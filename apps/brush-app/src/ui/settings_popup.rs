@@ -63,7 +63,7 @@ fn draw_training(ui: &mut Ui, args: &mut TrainStreamConfig, enabled: bool) {
     slider(
         ui,
         &mut args.train_config.total_train_iters,
-        1..=50000,
+        1..=100000,
         " steps",
         false,
         enabled,
@@ -166,7 +166,7 @@ fn draw_training(ui: &mut Ui, args: &mut TrainStreamConfig, enabled: bool) {
         slider(
             ui,
             &mut tc.growth_start_iter,
-            0..=20000,
+            0..=40000,
             "Growth start iteration",
             false,
             enabled,
@@ -174,7 +174,7 @@ fn draw_training(ui: &mut Ui, args: &mut TrainStreamConfig, enabled: bool) {
         slider(
             ui,
             &mut tc.growth_stop_iter,
-            5000..=20000,
+            5000..=80000,
             "Growth stop iteration",
             false,
             enabled,
@@ -205,6 +205,14 @@ fn draw_training(ui: &mut Ui, args: &mut TrainStreamConfig, enabled: bool) {
             0.0..=0.01,
             "Splat opacity decay",
             true,
+            enabled,
+        );
+        slider(
+            ui,
+            &mut tc.min_scale_factor,
+            0.0..=1.0,
+            "Anti-aliasing filter (0 = off, lower = sharper)",
+            false,
             enabled,
         );
         slider(
