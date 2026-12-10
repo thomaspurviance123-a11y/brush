@@ -1,0 +1,64 @@
+name: Web build (GitHub Pages)
+
+# Builds the brush-app web version and publishes it to GitHub Pages,
+# so changes can be tested in the browser without a local Rust setup.
+on:
+  push:
+    branches: [viewerstudio]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "brush-pages"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install wasm-pack
+        run: npm install -g wasm-pack
+
+      - name: Install npm packages
+        run: npm ci
+
+      - name: Build web app
+        working-directory: apps/brush-app/web
+        run: |
+          npm run build:wasm-release
+          BRUSH_BASE_PATH=/brush/ npx vite build
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: apps/brush-app/web/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-22.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
