@@ -9,6 +9,16 @@ const DEFAULT_MAX_SCENE_BATCH_CACHE_SIZE: &str = "6GiB";
 #[cfg(target_family = "wasm")]
 const DEFAULT_MAX_SCENE_BATCH_CACHE_SIZE: &str = "2GiB";
 
+/// Default budget for training images kept on the GPU. In the browser the CPU
+/// cache above is capped by the wasm heap, so images that don't fit there would
+/// be decoded and resized again on every visit (about a second each). The GPU
+/// is not bound by that limit: once an image has been uploaded it stays there.
+/// Off on native, where the CPU cache is large and decoding runs in parallel.
+#[cfg(not(target_family = "wasm"))]
+const DEFAULT_GPU_IMAGE_CACHE_SIZE: &str = "0";
+#[cfg(target_family = "wasm")]
+const DEFAULT_GPU_IMAGE_CACHE_SIZE: &str = "4GiB";
+
 #[derive(Clone, Debug, Args, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct ModelConfig {
@@ -54,6 +64,16 @@ pub struct LoadDatasetConfig {
     /// Max size of the cache for frames of the dataset, larger values usually improve performance for large datasets at the cost of more memory usage, can be e.g. 6G, 6000M, 6000MiB, 6000MB
     #[arg(long, help_heading = "Dataset Options", default_value = DEFAULT_MAX_SCENE_BATCH_CACHE_SIZE, value_parser = parse_size)]
     pub max_scene_batch_cache_size: u64,
+    /// Max GPU memory for training images kept on the GPU after their first use
+    /// (0 disables). Mainly for the browser, where it avoids decoding images again
+    /// on every step. Can be e.g. 4GiB, 3000MB.
+    #[arg(long, help_heading = "Dataset Options", default_value = DEFAULT_GPU_IMAGE_CACHE_SIZE, value_parser = parse_size)]
+    #[serde(default = "default_gpu_image_cache_size")]
+    pub gpu_image_cache_size: u64,
+}
+
+fn default_gpu_image_cache_size() -> u64 {
+    parse_size::parse_size(DEFAULT_GPU_IMAGE_CACHE_SIZE).unwrap_or(0)
 }
 
 fn parse_size(s: &str) -> Result<u64, parse_size::Error> {

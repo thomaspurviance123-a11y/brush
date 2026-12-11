@@ -54,6 +54,43 @@ impl BatchCache {
         self.used_bytes += batch.packed_bytes();
         self.slots[index] = Some(batch);
     }
+
+    /// Drop a view (it now lives on the GPU), freeing room for others.
+    fn remove(&mut self, index: usize) {
+        if let Some(batch) = self.slots[index].take() {
+            self.used_bytes = self.used_bytes.saturating_sub(batch.packed_bytes());
+        }
+    }
+}
+
+/// Train views whose packed image the trainer keeps on the GPU. The loader
+/// skips decoding these and sends only the camera; the trainer reuses its copy.
+/// Shared between one `SceneLoader` and one trainer; make a new one whenever
+/// either is rebuilt.
+pub struct GpuResident {
+    views: std::sync::Mutex<Vec<Option<([usize; 2], bool)>>>,
+}
+
+impl GpuResident {
+    pub fn new(n_views: usize) -> Arc<Self> {
+        Arc::new(Self {
+            views: std::sync::Mutex::new(vec![None; n_views]),
+        })
+    }
+
+    /// Size and alpha flag of a resident view.
+    pub fn get(&self, index: usize) -> Option<([usize; 2], bool)> {
+        self.views.lock().ok()?.get(index).copied().flatten()
+    }
+
+    /// Record that the trainer now holds this view on the GPU.
+    pub fn mark(&self, index: usize, size: [usize; 2], has_alpha: bool) {
+        if let Ok(mut views) = self.views.lock()
+            && let Some(slot) = views.get_mut(index)
+        {
+            *slot = Some((size, has_alpha));
+        }
+    }
 }
 
 pub struct SceneLoader {
@@ -65,6 +102,17 @@ pub struct SceneLoader {
 
 impl SceneLoader {
     pub fn new(scene: &Scene, seed: u64, config: &LoadDatasetConfig) -> Self {
+        Self::with_resident(scene, seed, config, None)
+    }
+
+    /// Like `new`, but views marked in `resident` are not decoded again: the
+    /// trainer already holds them on the GPU.
+    pub fn with_resident(
+        scene: &Scene,
+        seed: u64,
+        config: &LoadDatasetConfig,
+        resident: Option<Arc<GpuResident>>,
+    ) -> Self {
         // Prefetch buffer: at most 4 batches ahead of the trainer.
         // Two tasks per actor share this buffer so one task's I/O can
         // overlap with the other's decode + GPU upload.
@@ -94,10 +142,11 @@ impl SceneLoader {
                     let views = views.clone();
                     let cache = cache.clone();
                     let tx = tx.clone();
+                    let resident = resident.clone();
                     let task_seed = seed.wrapping_add(task_idx);
                     task_idx += 1;
                     actor
-                        .run(move || run_loader(views, cache, tx, task_seed))
+                        .run(move || run_loader(views, cache, tx, task_seed, resident))
                         .detach();
                 }
                 actor
@@ -123,6 +172,7 @@ async fn run_loader(
     cache: Arc<Mutex<BatchCache>>,
     tx: mpsc::Sender<SceneBatch>,
     seed: u64,
+    resident: Option<Arc<GpuResident>>,
 ) {
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let mut shuffled: Vec<usize> = Vec::new();
@@ -134,6 +184,24 @@ async fn run_loader(
         }
         let index = shuffled.pop().expect("Need at least one view in dataset");
         let view = &views[index];
+
+        // Already on the GPU: send just the camera, and free its CPU copy.
+        if let Some((size, has_alpha)) = resident.as_ref().and_then(|r| r.get(index)) {
+            cache.lock().await.remove(index);
+            let batch = SceneBatch {
+                img_packed: TensorData::new(Vec::<i32>::new(), [0, 0]),
+                has_alpha,
+                alpha_mode: view.image.alpha_mode(),
+                camera: view.camera,
+                view_index: Some(index),
+                resident_size: Some(size),
+            };
+            if tx.send(batch).await.is_err() {
+                break;
+            }
+            brush_async::yield_now().await;
+            continue;
+        }
 
         let cached = cache.lock().await.get(index);
 
@@ -153,6 +221,8 @@ async fn run_loader(
                 has_alpha,
                 alpha_mode: view.image.alpha_mode(),
                 camera: view.camera,
+                view_index: Some(index),
+                resident_size: None,
             };
 
             let mut cache = cache.lock().await;

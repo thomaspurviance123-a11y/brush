@@ -5,7 +5,11 @@ use crate::{
     slot::SlotSender,
 };
 use anyhow::Context;
-use brush_dataset::{load_dataset, scene::Scene, scene_loader::SceneLoader};
+use brush_dataset::{
+    load_dataset,
+    scene::Scene,
+    scene_loader::{GpuResident, SceneLoader},
+};
 use brush_render::gaussian_splats::{SplatRenderMode, Splats};
 use brush_rerun::visualize_tools::VisualizeTools;
 use brush_train::{
@@ -164,10 +168,13 @@ pub(crate) async fn train_stream(
     let mut eval_scene = dataset.eval;
 
     let mut train_duration = Duration::from_secs(0);
-    let mut dataloader = SceneLoader::new(
+    let gpu_cache_size = train_stream_config.load_config.gpu_image_cache_size;
+    let mut resident = GpuResident::new(dataset.train.views.len());
+    let mut dataloader = SceneLoader::with_resident(
         &dataset.train,
         process_config.seed,
         &train_stream_config.load_config,
+        Some(resident.clone()),
     );
     // Per-train-view (world center, focal-px at native res) for the
     // Mip-Splatting 3D filter (always on).
@@ -185,6 +192,7 @@ pub(crate) async fn train_stream(
         process_config.seed,
     );
     trainer.set_view_cams(view_cams.clone());
+    trainer.set_gpu_image_cache(resident.clone(), gpu_cache_size);
 
     // Get the dataset name from the base path (if available) for interpolation.
     let dataset_name = vfs
@@ -275,14 +283,20 @@ pub(crate) async fn train_stream(
             // Only rebuild the loader when the images actually changed size.
             // A rebuild throws away a warm batch cache and re-decodes the
             // whole dataset, which at 100% scale buys nothing.
-            if lod_img_pct < 100 {
-                let lod_scene = dataset.train.clone().with_image_scale(cumulative_scale);
-                dataloader = SceneLoader::new(
-                    &lod_scene,
-                    process_config.seed,
-                    &train_stream_config.load_config,
-                );
-            }
+            // The trainer is rebuilt below, dropping its GPU images, so the
+            // loader gets a fresh resident set too.
+            resident = GpuResident::new(dataset.train.views.len());
+            let lod_scene = if lod_img_pct < 100 {
+                dataset.train.clone().with_image_scale(cumulative_scale)
+            } else {
+                dataset.train.clone()
+            };
+            dataloader = SceneLoader::with_resident(
+                &lod_scene,
+                process_config.seed,
+                &train_stream_config.load_config,
+                Some(resident.clone()),
+            );
 
             let bounds = get_splat_bounds(splats.clone(), BOUND_PERCENTILE).await;
             trainer = SplatTrainer::new_seeded(
@@ -292,6 +306,7 @@ pub(crate) async fn train_stream(
                 process_config.seed,
             );
             trainer.set_view_cams(view_cams.clone());
+            trainer.set_gpu_image_cache(resident.clone(), gpu_cache_size);
 
             log::info!(
                 "LOD {current_lod}/{lod_levels}: Training for {lod_refine_steps} steps (image scale {:.0}%)",

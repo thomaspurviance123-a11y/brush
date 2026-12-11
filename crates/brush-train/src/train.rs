@@ -10,6 +10,7 @@ use crate::{
     stats::RefineRecord,
 };
 use brush_dataset::scene::SceneBatch;
+use brush_dataset::scene_loader::GpuResident;
 use brush_loss::{ImageLossConfig, image_loss};
 use brush_render::bwd::render_splats;
 use brush_render::gaussian_splats::Splats;
@@ -87,6 +88,12 @@ pub struct SplatTrainer {
     /// Mip-Splatting 3D filter. Empty disables it. The floor itself lives on
     /// the splats (recomputed at each refine), not here.
     view_cams: Vec<(glam::Vec3, f32)>,
+    /// Training images kept on the GPU after their first upload (see
+    /// `GpuResident`), keyed by train view index.
+    gt_cache: hashbrown::HashMap<usize, Tensor<2, Int>>,
+    gt_cache_bytes: u64,
+    gt_cache_budget: u64,
+    gt_resident: Option<std::sync::Arc<GpuResident>>,
     #[cfg(not(target_family = "wasm"))]
     lpips: Option<lpips::LpipsModel>,
 }
@@ -195,9 +202,23 @@ impl SplatTrainer {
             max_sh_degree: 0,
             rng: rand::rngs::StdRng::seed_from_u64(seed),
             view_cams: Vec::new(),
+            gt_cache: hashbrown::HashMap::new(),
+            gt_cache_bytes: 0,
+            gt_cache_budget: 0,
+            gt_resident: None,
             #[cfg(not(target_family = "wasm"))]
             lpips,
         }
+    }
+
+    /// Keep training images on the GPU after their first use, up to
+    /// `budget_bytes`, and tell the loader through `resident` which ones it
+    /// no longer needs to decode. The same `resident` must go to the loader.
+    pub fn set_gpu_image_cache(&mut self, resident: std::sync::Arc<GpuResident>, budget_bytes: u64) {
+        self.gt_cache.clear();
+        self.gt_cache_bytes = 0;
+        self.gt_cache_budget = budget_bytes;
+        self.gt_resident = (budget_bytes > 0).then_some(resident);
     }
 
     /// Percentile bounding box of the splats, refreshed on each refine.
@@ -232,8 +253,25 @@ impl SplatTrainer {
         // backend so it doesn't inherit the autodiff device's residual
         // checkpointing flag (the LPIPS `unpack_gt_rgb` path, via
         // `unwrap_wgpu_int`, expects a clean Wgpu tensor).
-        let gt_packed: Tensor<2, Int> =
-            Tensor::from_data(batch.img_packed, &device.clone().inner());
+        let cached_gt = batch.view_index.and_then(|i| self.gt_cache.get(&i)).cloned();
+        let gt_packed: Tensor<2, Int> = if let Some(gt) = cached_gt {
+            gt
+        } else {
+            assert!(
+                batch.resident_size.is_none(),
+                "loader sent a GPU-resident view the trainer doesn't hold"
+            );
+            let bytes = batch.packed_bytes();
+            let gt: Tensor<2, Int> = Tensor::from_data(batch.img_packed, &device.clone().inner());
+            if let (Some(index), Some(resident)) = (batch.view_index, self.gt_resident.as_ref())
+                && self.gt_cache_bytes + bytes <= self.gt_cache_budget
+            {
+                self.gt_cache.insert(index, gt.clone());
+                self.gt_cache_bytes += bytes;
+                resident.mark(index, [img_h, img_w], has_alpha);
+            }
+            gt
+        };
         let img_size = glam::uvec2(img_w as u32, img_h as u32);
         let base = &self.config.background_color;
         let base_bg = glam::Vec3::new(base[0], base[1], base[2]);

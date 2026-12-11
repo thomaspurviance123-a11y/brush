@@ -474,6 +474,7 @@ mod tests {
             invert_masks: false,
             units_per_meter: 1.0,
             max_scene_batch_cache_size: 0,
+            gpu_image_cache_size: 0,
         }
     }
 

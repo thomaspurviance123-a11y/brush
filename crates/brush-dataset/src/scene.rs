@@ -144,6 +144,12 @@ pub struct SceneBatch {
     pub has_alpha: bool,
     pub alpha_mode: AlphaMode,
     pub camera: Camera,
+    /// Index of the train view this batch came from, when known. Lets the
+    /// trainer keep the image on the GPU (see `GpuResident`).
+    pub view_index: Option<usize>,
+    /// Set when the trainer already holds this view's image on the GPU: then
+    /// `img_packed` is empty and this is the image size.
+    pub resident_size: Option<[usize; 2]>,
 }
 
 impl SceneBatch {
@@ -157,7 +163,8 @@ impl SceneBatch {
     }
 
     pub fn img_size(&self) -> [usize; 2] {
-        [self.img_packed.shape()[0], self.img_packed.shape()[1]]
+        self.resident_size
+            .unwrap_or([self.img_packed.shape()[0], self.img_packed.shape()[1]])
     }
 }
 
