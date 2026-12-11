@@ -76,7 +76,8 @@ impl EmbeddedApp {
     /// Installs a panic hook, then returns.
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
-        #[cfg(debug_assertions)]
+        // Also in release builds, so the Log tab shows training info (e.g. the
+        // per-step timing breakdown).
         crate::ui::log_panel::install_global_logger(
             Box::new(crate::ui::log_panel::ConsoleLogger),
             log::LevelFilter::Info,
