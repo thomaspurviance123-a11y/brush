@@ -225,7 +225,17 @@ pub(crate) async fn train_stream(
     let process_config = &train_stream_config.process_config;
 
     log::info!("Start training loop.");
+    // Rolling timing breakdown, logged every 100 steps (Log tab), to see where
+    // a step's time goes: waiting for data, the train step, refine, or the rest.
+    let mut t_wait = Duration::ZERO;
+    let mut t_step = Duration::ZERO;
+    let mut t_refine = Duration::ZERO;
+    let mut t_total = Duration::ZERO;
+    let mut t_count = 0u32;
+    let mut last_loop = Instant::now();
     for iter in process_config.start_iter..train_stream_config.train_config.total_iters() {
+        t_total += last_loop.elapsed();
+        last_loop = Instant::now();
         let target_lod = if lod_levels == 0 || iter < training_steps {
             0u32
         } else {
@@ -320,6 +330,8 @@ pub(crate) async fn train_stream(
             .next_batch()
             .instrument(trace_span!("Wait for next data batch"))
             .await;
+        let wait_dur = step_time.elapsed();
+        let train_start = Instant::now();
 
         // Lift splats onto the autodiff graph for this step, run training,
         // then strip back to inner so the viewer slot sees plain splats.
@@ -328,6 +340,7 @@ pub(crate) async fn train_stream(
         let diff_splats = splats.train();
         let (new_diff_splats, stats) = trainer.step(batch, diff_splats).await;
         splats = new_diff_splats.valid();
+        let train_dur = train_start.elapsed();
 
         // Phase-local iteration for refine gating
         let phase_iter = if current_lod == 0 {
@@ -369,6 +382,29 @@ pub(crate) async fn train_stream(
 
         let step_dur = step_time.elapsed();
         train_duration += step_dur;
+
+        t_wait += wait_dur;
+        t_step += train_dur;
+        t_refine += refine_dur;
+        t_count += 1;
+        if t_count == 100 {
+            // Time between the end of one logged window and the next, so the
+            // total also covers what happens outside this loop body.
+            let total = t_total;
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0 / 100.0;
+            log::info!(
+                "Timing per step (avg of 100, iter {iter}): wait for data {:.1} ms, train step {:.1} ms, refine {:.1} ms, whole loop {:.1} ms",
+                ms(t_wait),
+                ms(t_step),
+                ms(t_refine),
+                ms(total)
+            );
+            t_wait = Duration::ZERO;
+            t_step = Duration::ZERO;
+            t_refine = Duration::ZERO;
+            t_total = Duration::ZERO;
+            t_count = 0;
+        }
 
         // Do evals. We skip this for LODs as it'd be confusing for rerun, but, could
         // revisit this.
