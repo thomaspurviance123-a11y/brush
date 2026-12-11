@@ -1,10 +1,10 @@
 use clap::Args;
 use serde::{Deserialize, Serialize};
 
-#[cfg(rerun)]
+#[cfg(not(target_family = "wasm"))]
 pub mod burn_to_rerun;
 
-// visualize_tools has a noop implementation where rerun isn't built.
+// visualize_tools has a noop implementation for WASM.
 pub mod visualize_tools;
 
 #[derive(Clone, Args, Serialize, Deserialize)]

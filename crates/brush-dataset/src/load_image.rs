@@ -200,9 +200,7 @@ fn decode_with_cap(
     if is_jpeg && let Some(img) = decode_jpeg_scaled(bytes, max_resolution) {
         return Ok(img);
     }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    reader.no_limits();
-    reader.decode()
+    image::load_from_memory(bytes)
 }
 
 fn decode_jpeg_scaled(bytes: &[u8], max_resolution: u32) -> Option<DynamicImage> {

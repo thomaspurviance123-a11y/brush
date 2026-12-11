@@ -323,9 +323,10 @@ mod tests {
         ])
         .unwrap();
 
-        std::assert_matches!(
+        assert!(matches!(
             &cli.source,
-            Some(DataSource::Path(p)) if p == "some/dataset/path");
+            Some(DataSource::Path(p)) if p == "some/dataset/path"
+        ));
         // Passing a source flips the viewer default off.
         assert!(!cli.with_viewer);
 
@@ -344,9 +345,10 @@ mod tests {
     #[test]
     fn parses_url_source() {
         let cli = Cli::try_parse_from(["brush-cli", "https://example.com/data.zip"]).unwrap();
-        std::assert_matches!(
+        assert!(matches!(
             &cli.source,
-            Some(DataSource::Url(u)) if u == "https://example.com/data.zip");
+            Some(DataSource::Url(u)) if u == "https://example.com/data.zip"
+        ));
     }
 
     #[test]
