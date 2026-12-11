@@ -1,0 +1,119 @@
+name: Speed test builds (several Brush versions)
+
+# Builds several Brush versions side by side and publishes them to GitHub Pages,
+# each under its own path, to find where browser training got slower.
+# Start it by hand: Actions -> this workflow -> Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      refs:
+        description: "Commits or branches, comma separated"
+        default: "48ca31c28b74d85bbd938f03e53cb66c7b94789a,3b80985709e2ec04fd6c8622a40e36473647a8e0,3da02ecfe91aae9c011a8c8c482d82860b88eb1f,ce76c88f62df3f6020281f8f87f7a60143af166f,993c3a23dd91983394de8cae968d0c7a42ae7ca4,64b8533863338907cba2485c1c95325b82e5765d,viewerstudio"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-22.04
+    outputs:
+      refs: ${{ steps.p.outputs.refs }}
+    steps:
+      - id: p
+        run: |
+          echo "refs=$(echo '${{ inputs.refs }}' | jq -R -c 'split(",") | map(gsub("^\\s+|\\s+$";""))')" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(needs.plan.outputs.refs) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          fetch-depth: 0
+          lfs: true
+
+      - id: info
+        run: |
+          echo "name=$(git log -1 --format=%ad --date=format:%m-%d)-$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "speed-${{ steps.info.outputs.name }}"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install wasm-pack
+        run: npm install -g wasm-pack
+
+      - name: Install npm packages
+        run: npm ci
+
+      - name: Build web app
+        working-directory: apps/brush-app/web
+        run: |
+          npm run build:wasm-release
+          BRUSH_BASE_PATH=/brush/${{ steps.info.outputs.name }}/ npx vite build
+
+      - name: Stage
+        run: |
+          mkdir -p out/${{ steps.info.outputs.name }}
+          cp -r apps/brush-app/web/dist/. out/${{ steps.info.outputs.name }}/
+          echo "${{ steps.info.outputs.name }} $(git log -1 --format='%s' | head -c 90)" > out/${{ steps.info.outputs.name }}.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: site-${{ steps.info.outputs.name }}
+          path: out
+
+  deploy:
+    needs: build
+    if: always()
+    runs-on: ubuntu-22.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: site-*
+          merge-multiple: true
+          path: site
+
+      - name: Index page
+        run: |
+          cd site
+          {
+            echo '<!doctype html><meta charset="utf-8"><title>Brush speed test</title>'
+            echo '<body style="font:16px system-ui;background:#111;color:#eee;padding:24px"><h2>Brush speed test builds</h2><ol>'
+            for f in $(ls *.txt | sort); do
+              n="${f%.txt}"
+              echo "<li style=\"margin:10px 0\"><a style=\"color:#7cf\" href=\"./$n/\">$n</a> &nbsp; $(cut -d' ' -f2- "$f")</li>"
+            done
+            echo '</ol></body>'
+          } > index.html
+          rm -f *.txt
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - id: deployment
+        uses: actions/deploy-pages@v4
