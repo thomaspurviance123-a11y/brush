@@ -203,7 +203,7 @@ impl EmbeddedApp {
         }
         let config: brush_process::config::TrainStreamConfig =
             serde_json::from_value(merged).map_err(|e| JsValue::from_str(&format!("config: {e}")))?;
-        let Some(app) = self.runner.app_mut::<App>() else {
+        let Some(mut app) = self.runner.app_mut::<App>() else {
             return Err(JsValue::from_str("Brush is not started"));
         };
         app.embed_units_per_meter = config.load_config.units_per_meter;
@@ -243,7 +243,7 @@ impl EmbeddedApp {
     /// Stop and drop the running process.
     #[wasm_bindgen]
     pub fn reset(&self) {
-        if let Some(app) = self.runner.app_mut::<App>() {
+        if let Some(mut app) = self.runner.app_mut::<App>() {
             app.context().reset_session();
             app.embed_status = crate::ui::app::EmbedStatus { state: "idle".into(), ..Default::default() };
         }
