@@ -19,6 +19,15 @@ struct LogEntry {
 
 static LOG_BUFFER: Mutex<VecDeque<LogEntry>> = Mutex::new(VecDeque::new());
 
+/// Lines not yet taken by an embedding page (wasm.rs `take_log`).
+static EMBED_LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+/// New log lines since the last call ("LEVEL message"), for an embedding page.
+#[allow(dead_code)] // Used from wasm.rs.
+pub fn take_embed_log() -> Vec<String> {
+    EMBED_LOG.lock().map(|mut b| b.drain(..).collect()).unwrap_or_default()
+}
+
 /// A logger that pushes records into the in-memory ring buffer used by
 /// [`LogPanel`] and forwards them to an underlying logger (`env_logger`,
 /// `wasm_logger`, or whatever the platform installs).
@@ -45,6 +54,12 @@ impl Log for ChainedLogger {
             message: format!("{}", record.args()),
         });
         drop(buf);
+        if let Ok(mut embed) = EMBED_LOG.lock() {
+            if embed.len() >= MAX_ENTRIES {
+                embed.pop_front();
+            }
+            embed.push_back(format!("{} {}", record.level(), record.args()));
+        }
         self.inner.log(record);
     }
 
@@ -105,7 +120,7 @@ impl AppPane for LogPanel {
     fn is_visible(&self, process: &UiProcess) -> bool {
         // Hidden until something interesting is happening — keeps the default
         // landing layout focused on Stats / Settings.
-        process.is_loading() || process.is_training()
+        process.ui_mode() == crate::ui::UiMode::Default && (process.is_loading() || process.is_training())
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _process: &UiProcess) {

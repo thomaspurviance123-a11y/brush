@@ -224,6 +224,12 @@ impl EmbeddedApp {
             .unwrap_or_else(|| "{\"state\":\"idle\"}".to_owned())
     }
 
+    /// Log lines since the last call, one per line ("LEVEL message").
+    #[wasm_bindgen]
+    pub fn take_log(&self) -> String {
+        crate::ui::log_panel::take_embed_log().join("\n")
+    }
+
     #[wasm_bindgen]
     pub fn set_paused(&self, paused: bool) {
         if let Some(app) = self.runner.app_mut::<App>() {
