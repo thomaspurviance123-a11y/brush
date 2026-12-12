@@ -116,7 +116,15 @@ impl LoadImage {
         if scale < 1.0 {
             let new_w = (img.width() as f32 * scale).max(1.0) as u32;
             let new_h = (img.height() as f32 * scale).max(1.0) as u32;
-            Ok(img.resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3))
+            // In the browser decoding runs on the main thread, and Lanczos3
+            // made resizing the slowest part of the first pass over the
+            // dataset. Triangle is several times faster and visually close
+            // when shrinking photos.
+            #[cfg(target_family = "wasm")]
+            let filter = image::imageops::FilterType::Triangle;
+            #[cfg(not(target_family = "wasm"))]
+            let filter = image::imageops::FilterType::Lanczos3;
+            Ok(img.resize_exact(new_w, new_h, filter))
         } else {
             Ok(img)
         }
