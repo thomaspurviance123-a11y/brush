@@ -106,8 +106,12 @@ impl DataSource {
     async fn fetch_url(url: String) -> Result<Arc<BrushVfs>, DataSourceError> {
         let mut url = url.clone();
 
-        if url.starts_with("https://") || url.starts_with("http://") {
-            // fine, can use as is.
+        if url.starts_with("https://")
+            || url.starts_with("http://")
+            || url.starts_with("blob:")
+            || url.starts_with("data:")
+        {
+            // fine, can use as is (blob: and data: URLs come from the embedding page).
         } else if url.starts_with('/') {
             #[cfg(target_family = "wasm")]
             {
