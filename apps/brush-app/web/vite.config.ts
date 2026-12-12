@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, readdirSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
@@ -21,10 +21,20 @@ export default defineConfig({
       apply: 'build',
       closeBundle() {
         const src = join(import.meta.dirname, 'pkg'), out = join(import.meta.dirname, 'dist', 'pkg');
-        mkdirSync(out, { recursive: true });
-        for (const f of readdirSync(src)) {
-          if (/\.(js|wasm|d\.ts)$/.test(f)) copyFileSync(join(src, f), join(out, f));
-        }
+        const files: string[] = [];
+        const copy = (rel: string) => {
+          for (const e of readdirSync(join(src, rel), { withFileTypes: true })) {
+            const r = rel ? `${rel}/${e.name}` : e.name;
+            if (e.isDirectory()) copy(r);
+            else if (/\.(js|wasm|ts)$/.test(e.name)) {
+              mkdirSync(join(out, rel), { recursive: true });
+              copyFileSync(join(src, r), join(out, r));
+              files.push(r);
+            }
+          }
+        };
+        copy('');
+        writeFileSync(join(out, 'files.json'), JSON.stringify(files));
       },
     },
   ],
