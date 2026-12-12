@@ -231,6 +231,15 @@ impl EmbeddedApp {
         }
     }
 
+    /// Stop the app and free its canvas (the page is closing the view).
+    #[wasm_bindgen]
+    pub fn destroy(&self) {
+        if let Some(app) = self.runner.app_mut::<App>() {
+            app.context().reset_session();
+        }
+        self.runner.destroy();
+    }
+
     /// Stop and drop the running process.
     #[wasm_bindgen]
     pub fn reset(&self) {
