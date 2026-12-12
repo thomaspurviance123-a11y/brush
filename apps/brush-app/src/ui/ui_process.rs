@@ -134,6 +134,11 @@ impl UiProcess {
         }
     }
 
+    #[allow(dead_code)] // Used from wasm.rs.
+    pub fn set_controls(&self, prefs: Option<crate::ui::camera_controls::ControlsPrefs>) {
+        self.write().controls.settings.controls = prefs;
+    }
+
     pub fn set_cam_settings(&self, settings: &CameraSettings) {
         let mut inner = self.write();
         inner.controls.settings = settings.clone();

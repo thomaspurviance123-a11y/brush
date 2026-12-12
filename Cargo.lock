@@ -1100,6 +1100,7 @@ dependencies = [
  "rand 0.10.4",
  "rrfd",
  "serde",
+ "serde_json",
  "tokio",
  "tokio-stream",
  "tracing",
@@ -1214,6 +1215,7 @@ dependencies = [
  "image",
  "itertools 0.15.0",
  "jpeg-decoder",
+ "js-sys",
  "log",
  "parse-size",
  "rand 0.10.4",
@@ -1223,7 +1225,10 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wasm-bindgen-test",
+ "web-sys",
 ]
 
 [[package]]

@@ -150,6 +150,22 @@ pub struct CameraSettings {
     pub background: Option<Vec3>,
     pub grid_enabled: Option<bool>,
     pub clamping: CameraClamping,
+    /// Mouse buttons like a host app's viewport (None: Brush's own controls).
+    pub controls: Option<crate::ui::camera_controls::ControlsPrefs>,
+}
+
+/// What an embedding page can read about the running process.
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbedStatus {
+    /// "idle", "loading", "training", "done" or "error".
+    pub state: String,
+    pub iter: u32,
+    pub total_iters: u32,
+    pub splats: u32,
+    pub elapsed_ms: f64,
+    pub error: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 const TREE_STORAGE_KEY: &str = "brush_tile_tree_v3";
@@ -157,6 +173,11 @@ const TREE_STORAGE_KEY: &str = "brush_tile_tree_v3";
 pub struct App {
     tree: egui_tiles::Tree<PaneRef>,
     tree_ctx: AppTree,
+    #[allow(dead_code)] // Read from wasm.rs.
+    pub embed_status: EmbedStatus,
+    /// Units per metre of the dataset trained through wasm.rs (for export).
+    #[allow(dead_code)]
+    pub embed_units_per_meter: f32,
 }
 
 impl App {
@@ -234,6 +255,8 @@ impl App {
         Self {
             tree,
             tree_ctx: AppTree { process: context },
+            embed_status: EmbedStatus { state: "idle".into(), ..Default::default() },
+            embed_units_per_meter: 1.0,
         }
     }
 
@@ -271,9 +294,45 @@ impl App {
         tiles.insert_container(content)
     }
 
+    fn track_status(&mut self, message: &anyhow::Result<ProcessMessage>) {
+        use brush_process::message::TrainMessage;
+        let st = &mut self.embed_status;
+        match message {
+            Ok(ProcessMessage::NewProcess) => {
+                *st = EmbedStatus { state: "loading".into(), ..Default::default() };
+            }
+            Ok(ProcessMessage::SplatsUpdated { num_splats, .. }) => st.splats = *num_splats,
+            Ok(ProcessMessage::Warning { error }) => {
+                if st.warnings.len() < 50 {
+                    st.warnings.push(format!("{error:#}"));
+                }
+            }
+            Ok(ProcessMessage::TrainMessage(msg)) => match msg {
+                TrainMessage::TrainConfig { config } => {
+                    st.total_iters = config.train_config.total_iters();
+                    st.state = "loading".into();
+                }
+                TrainMessage::TrainStep { iter, total_elapsed, .. } => {
+                    st.state = "training".into();
+                    st.iter = *iter;
+                    st.elapsed_ms = total_elapsed.as_secs_f64() * 1000.0;
+                }
+                TrainMessage::RefineStep { cur_splat_count, .. } => st.splats = *cur_splat_count,
+                TrainMessage::DoneTraining => st.state = "done".into(),
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(e) => {
+                st.state = "error".into();
+                st.error = Some(format!("{e:#}"));
+            }
+        }
+    }
+
     fn receive_messages(&mut self) {
         let _span = trace_span!("Receive Messages").entered();
         for message in self.tree_ctx.process.message_queue() {
+            self.track_status(&message);
             for (_, tile) in self.tree.tiles.iter_mut() {
                 if let egui_tiles::Tile::Pane(pane) = tile {
                     let p = pane.get_mut().as_pane_mut();

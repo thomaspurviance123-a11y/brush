@@ -75,6 +75,7 @@ impl CameraSettings {
             },
             background: background.map(|v| v.to_glam()),
             grid_enabled,
+            controls: None,
         })
     }
 }
@@ -180,6 +181,93 @@ impl EmbeddedApp {
             app.context()
                 .set_focal_point(focal_point, focus_distance, rotation);
         }
+    }
+
+    /// Start training on a dataset URL (e.g. a blob: URL of a zip with images/
+    /// and sparse/0/). `config_json`: TrainStreamConfig fields (kebab-case) to
+    /// change; the rest keep Brush's defaults.
+    #[wasm_bindgen]
+    pub fn train(&self, url: &str, config_json: &str) -> Result<(), JsValue> {
+        let base = serde_json::to_value(brush_process::config::TrainStreamConfig::default())
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let patch: serde_json::Value =
+            serde_json::from_str(config_json).map_err(|e| JsValue::from_str(&format!("config: {e}")))?;
+        let mut merged = base;
+        if let (Some(m), Some(p)) = (merged.as_object_mut(), patch.as_object()) {
+            for (k, v) in p {
+                if !m.contains_key(k) {
+                    return Err(JsValue::from_str(&format!("config: unknown setting {k}")));
+                }
+                m.insert(k.clone(), v.clone());
+            }
+        }
+        let config: brush_process::config::TrainStreamConfig =
+            serde_json::from_value(merged).map_err(|e| JsValue::from_str(&format!("config: {e}")))?;
+        let Some(app) = self.runner.app_mut::<App>() else {
+            return Err(JsValue::from_str("Brush is not started"));
+        };
+        app.embed_units_per_meter = config.load_config.units_per_meter;
+        app.embed_status = crate::ui::app::EmbedStatus { state: "loading".into(), ..Default::default() };
+        app.context().connect_to_process(create_process(
+            DataSource::Url(url.to_owned()),
+            async move |_init| Some(config),
+        ));
+        Ok(())
+    }
+
+    /// The running process as JSON: state, iter, totalIters, splats, elapsedMs, error, warnings.
+    #[wasm_bindgen]
+    pub fn status(&self) -> String {
+        self.runner
+            .app_mut::<App>()
+            .and_then(|app| serde_json::to_string(&app.embed_status).ok())
+            .unwrap_or_else(|| "{\"state\":\"idle\"}".to_owned())
+    }
+
+    #[wasm_bindgen]
+    pub fn set_paused(&self, paused: bool) {
+        if let Some(app) = self.runner.app_mut::<App>() {
+            app.context().set_train_paused(paused);
+        }
+    }
+
+    /// Stop and drop the running process.
+    #[wasm_bindgen]
+    pub fn reset(&self) {
+        if let Some(app) = self.runner.app_mut::<App>() {
+            app.context().reset_session();
+            app.embed_status = crate::ui::app::EmbedStatus { state: "idle".into(), ..Default::default() };
+        }
+    }
+
+    /// Mouse controls like the host's viewport ("" = Brush's own).
+    #[wasm_bindgen]
+    pub fn set_controls(&self, preset: &str, invert_zoom: bool, emulate_middle: bool) {
+        if let Some(app) = self.runner.app_mut::<App>() {
+            app.context().set_controls((!preset.is_empty()).then(|| crate::ui::camera_controls::ControlsPrefs {
+                preset: preset.to_owned(),
+                invert_zoom,
+                emulate_middle,
+            }));
+        }
+    }
+
+    /// The current splats as a .ply file (Uint8Array), in the dataset's units.
+    #[wasm_bindgen]
+    pub fn export_ply(&self) -> wasm_bindgen_futures::js_sys::Promise {
+        let job = self.runner.app_mut::<App>().and_then(|app| {
+            let splats = app.context().current_splats().latest()?;
+            Some((splats, app.context().up_axis(), app.embed_units_per_meter))
+        });
+        wasm_bindgen_futures::future_to_promise(async move {
+            let Some((splats, up_axis, units)) = job else {
+                return Err(JsValue::from_str("No splats yet"));
+            };
+            let data = brush_serde::splat_to_ply(splats.scaled(units), up_axis)
+                .await
+                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+            Ok(wasm_bindgen_futures::js_sys::Uint8Array::from(data.as_slice()).into())
+        })
     }
 
     #[wasm_bindgen]

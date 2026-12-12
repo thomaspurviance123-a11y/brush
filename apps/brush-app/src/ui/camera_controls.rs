@@ -15,6 +15,66 @@ pub struct CameraClamping {
     pub max_yaw: Option<f32>,
 }
 
+/// Mouse buttons and modifiers as in a host app's 3D viewport, so an embedding
+/// page (ViewerStudio) can make Brush's view feel like its own.
+#[derive(Clone, Default, PartialEq)]
+pub struct ControlsPrefs {
+    /// "viewerstudio", "blender", "max", "maya", "unity" or "trackpad".
+    pub preset: String,
+    pub invert_zoom: bool,
+    /// Alt + left button works like the middle button.
+    pub emulate_middle: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DragAction {
+    Orbit,
+    Pan,
+    Dolly,
+    Look,
+}
+
+/// What a drag with `button` (0 left, 1 middle, 2 right) does with this preset.
+fn drag_action(p: &ControlsPrefs, button: u8, alt: bool, ctrl: bool, shift: bool) -> Option<DragAction> {
+    use DragAction::{Dolly, Look, Orbit, Pan};
+    let (mut b, mut alt) = (button, alt);
+    let emulate_ok = matches!(p.preset.as_str(), "viewerstudio" | "blender" | "trackpad");
+    if p.emulate_middle && b == 0 && alt && emulate_ok {
+        b = 1;
+        alt = false;
+    }
+    let swap = shift || ctrl;
+    match p.preset.as_str() {
+        "blender" => match b {
+            1 => Some(if ctrl { Dolly } else if shift { Pan } else { Orbit }),
+            2 => Some(if swap { Pan } else { Orbit }),
+            _ => None,
+        },
+        "max" => match b {
+            1 => Some(if ctrl && alt { Dolly } else if alt { Orbit } else { Pan }),
+            2 => Some(if swap { Pan } else { Orbit }),
+            _ => None,
+        },
+        "maya" => match b {
+            0 => alt.then_some(Orbit),
+            1 => Some(Pan),
+            2 => Some(if alt { Dolly } else if swap { Pan } else { Orbit }),
+            _ => None,
+        },
+        "unity" => match b {
+            0 => alt.then_some(Orbit),
+            1 => Some(Pan),
+            2 => Some(if alt { Dolly } else if swap { Pan } else { Look }),
+            _ => None,
+        },
+        _ => match b {
+            1 => Some(if swap { Orbit } else { Pan }),
+            2 => Some(if swap { Pan } else { Orbit }),
+            _ => None,
+        },
+    }
+}
+
 pub struct CameraController {
     pub position: Vec3,
     pub rotation: Quat,
@@ -148,10 +208,32 @@ impl CameraController {
         let rmb = response.dragged_by(egui::PointerButton::Secondary);
         let mmb = response.dragged_by(egui::PointerButton::Middle);
 
-        let look_pan = mmb || (lmb && ui.input(|r| r.modifiers.ctrl)) || has_multi_touch;
-        let look_fps =
-            (rmb || (lmb && ui.input(|r| r.key_down(egui::Key::Space)))) && !has_multi_touch;
-        let look_orbit = lmb && !look_pan && !look_fps;
+        let mut dolly_drag = false;
+        let (look_pan, look_fps, look_orbit) = if let Some(prefs) = &self.settings.controls {
+            let m = ui.input(|r| r.modifiers);
+            let button = if lmb {
+                Some(0)
+            } else if mmb {
+                Some(1)
+            } else if rmb {
+                Some(2)
+            } else {
+                None
+            };
+            let action = button.and_then(|b| drag_action(prefs, b, m.alt, m.ctrl || m.mac_cmd, m.shift));
+            dolly_drag = action == Some(DragAction::Dolly) && !has_multi_touch;
+            (
+                action == Some(DragAction::Pan) || has_multi_touch,
+                action == Some(DragAction::Look) && !has_multi_touch,
+                action == Some(DragAction::Orbit) && !has_multi_touch,
+            )
+        } else {
+            let look_pan = mmb || (lmb && ui.input(|r| r.modifiers.ctrl)) || has_multi_touch;
+            let look_fps =
+                (rmb || (lmb && ui.input(|r| r.key_down(egui::Key::Space)))) && !has_multi_touch;
+            let look_orbit = lmb && !look_pan && !look_fps;
+            (look_pan, look_fps, look_orbit)
+        };
 
         let mouselook_speed = 0.002;
 
@@ -361,11 +443,25 @@ impl CameraController {
 
         // Handle scroll wheel: move back, and adjust focus distance.
         // Only zoom when mouse is over the scene view.
-        let scrolled = if response.hovered() {
+        let mut scrolled = if response.hovered() {
             ui.input(|r| r.smooth_scroll_delta.y)
         } else {
             0.0
         };
+        if let Some(prefs) = &self.settings.controls {
+            if prefs.invert_zoom {
+                scrolled = -scrolled;
+            }
+            // Zoom drag: right or up = closer, like the host app.
+            if dolly_drag {
+                let mut d = mouse_delta.x - mouse_delta.y;
+                if prefs.invert_zoom {
+                    d = -d;
+                }
+                scrolled += d * 4.0;
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+        }
         let scroll_speed = 0.001;
 
         let old_pivot = self.position + self.rotation * Vec3::Z * self.focus_distance;
