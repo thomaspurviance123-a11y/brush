@@ -126,7 +126,9 @@ impl SceneLoader {
         } else {
             std::thread::available_parallelism().map_or(8, |p| p.get())
         };
-        const TASKS_PER_ACTOR: usize = 2;
+        // On wasm the browser decodes images off the main thread, so a few
+        // more tasks keep several decodes in flight at once.
+        let tasks_per_actor: usize = if cfg!(target_family = "wasm") { 4 } else { 2 };
 
         let views = scene.views.clone();
         let cache = Arc::new(Mutex::new(BatchCache::new(
@@ -138,7 +140,7 @@ impl SceneLoader {
         let actors: Vec<Actor> = (0..n_actors)
             .map(|i| {
                 let actor = Actor::new(&format!("dataloader-{i}"));
-                for _ in 0..TASKS_PER_ACTOR {
+                for _ in 0..tasks_per_actor {
                     let views = views.clone();
                     let cache = cache.clone();
                     let tx = tx.clone();

@@ -64,7 +64,20 @@ impl LoadImage {
             .await?
             .read_to_end(&mut img_bytes)
             .await?;
-        let mut img = decode_with_cap(&img_bytes, &self.path, self.max_resolution)?;
+        // In the browser, let the browser decode and shrink the photo: it does
+        // that natively and off the main thread, which is far faster than
+        // decoding in wasm. Falls back to the Rust decoder when that fails.
+        #[cfg(target_family = "wasm")]
+        let browser_img =
+            browser_decode::decode(&img_bytes, |w, h| self.output_size(w, h)).await;
+        #[cfg(not(target_family = "wasm"))]
+        let browser_img: Option<DynamicImage> = None;
+
+        let already_sized = browser_img.is_some();
+        let mut img = match browser_img {
+            Some(img) => img,
+            None => decode_with_cap(&img_bytes, &self.path, self.max_resolution)?,
+        };
 
         // Copy over mask.
         if let Some(mask_path) = &self.mask_path {
@@ -112,10 +125,12 @@ impl LoadImage {
             img = masked_img.into();
         }
 
-        let scale = self.output_scale(img.width(), img.height());
-        if scale < 1.0 {
-            let new_w = (img.width() as f32 * scale).max(1.0) as u32;
-            let new_h = (img.height() as f32 * scale).max(1.0) as u32;
+        if already_sized {
+            return Ok(img);
+        }
+
+        let (new_w, new_h) = self.output_size(img.width(), img.height());
+        if (new_w, new_h) != (img.width(), img.height()) {
             // In the browser decoding runs on the main thread, and Lanczos3
             // made resizing the slowest part of the first pass over the
             // dataset. Triangle is several times faster and visually close
@@ -127,6 +142,19 @@ impl LoadImage {
             Ok(img.resize_exact(new_w, new_h, filter))
         } else {
             Ok(img)
+        }
+    }
+
+    /// Size `load()` produces for a source of size `w`x`h`.
+    fn output_size(&self, w: u32, h: u32) -> (u32, u32) {
+        let scale = self.output_scale(w, h);
+        if scale < 1.0 {
+            (
+                (w as f32 * scale).max(1.0) as u32,
+                (h as f32 * scale).max(1.0) as u32,
+            )
+        } else {
+            (w, h)
         }
     }
 
@@ -230,6 +258,82 @@ fn decode_jpeg_scaled(bytes: &[u8], max_resolution: u32) -> Option<DynamicImage>
         }
         // CMYK32 / L16 are rare in photogrammetry data; fall back to image crate.
         _ => None,
+    }
+}
+
+/// Decoding through the browser's own image decoder (`createImageBitmap`).
+#[cfg(target_family = "wasm")]
+mod browser_decode {
+    use image::{DynamicImage, ImageBuffer, ImageDecoder, metadata::Orientation};
+    use std::io::Cursor;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+
+    /// Decode `bytes` and resize to `size(w, h)`. Returns `None` whenever the
+    /// result might differ from the Rust decoder (alpha, EXIF rotation, ...)
+    /// so the caller can fall back to it.
+    pub async fn decode(
+        bytes: &[u8],
+        size: impl Fn(u32, u32) -> (u32, u32),
+    ) -> Option<DynamicImage> {
+        // Read the header only: size, alpha and EXIF orientation.
+        let mut decoder = image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?
+            .into_decoder()
+            .ok()?;
+        let (src_w, src_h) = decoder.dimensions();
+        // The browser applies EXIF rotation and premultiplies alpha; the Rust
+        // path does neither, so leave those images to it.
+        if decoder.color_type().has_alpha()
+            || !matches!(decoder.orientation().ok()?, Orientation::NoTransforms)
+        {
+            return None;
+        }
+        drop(decoder);
+        let (w, h) = size(src_w, src_h);
+
+        let array = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
+        let blob = web_sys::Blob::new_with_u8_array_sequence(&array).ok()?;
+        let opts = web_sys::ImageBitmapOptions::new();
+        opts.set_color_space_conversion(web_sys::ColorSpaceConversion::None);
+        opts.set_premultiply_alpha(web_sys::PremultiplyAlpha::None);
+        if (w, h) != (src_w, src_h) {
+            opts.set_resize_width(w);
+            opts.set_resize_height(h);
+            opts.set_resize_quality(web_sys::ResizeQuality::High);
+        }
+
+        let global = js_sys::global();
+        let promise = if let Some(window) = global.dyn_ref::<web_sys::Window>() {
+            window
+                .create_image_bitmap_with_blob_and_image_bitmap_options(&blob, &opts)
+                .ok()?
+        } else {
+            global
+                .dyn_ref::<web_sys::WorkerGlobalScope>()?
+                .create_image_bitmap_with_blob_and_image_bitmap_options(&blob, &opts)
+                .ok()?
+        };
+        let bitmap: web_sys::ImageBitmap = JsFuture::from(promise).await.ok()?.dyn_into().ok()?;
+        if (bitmap.width(), bitmap.height()) != (w, h) {
+            bitmap.close();
+            return None;
+        }
+
+        let canvas = web_sys::OffscreenCanvas::new(w, h).ok()?;
+        let ctx: web_sys::OffscreenCanvasRenderingContext2d =
+            canvas.get_context("2d").ok()??.dyn_into().ok()?;
+        let drawn = ctx.draw_image_with_image_bitmap(&bitmap, 0.0, 0.0);
+        bitmap.close();
+        drawn.ok()?;
+        let rgba = ctx
+            .get_image_data(0.0, 0.0, w as f64, h as f64)
+            .ok()?
+            .data()
+            .0;
+        let rgba = ImageBuffer::from_raw(w, h, rgba)?;
+        Some(DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(rgba).into_rgb8()))
     }
 }
 

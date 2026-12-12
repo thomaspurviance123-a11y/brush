@@ -99,8 +99,6 @@ dwarf-debug-info = true
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = [
     "-Oz",
-    # Keep the function name section so browser profiles show real names.
-    "-g",
     "--converge",
     "--enable-bulk-memory",
     "--enable-nontrapping-float-to-int",
