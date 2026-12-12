@@ -214,7 +214,11 @@ impl UiProcess {
     pub fn connect_to_process(&self, process: RunningProcess) {
         {
             let mut inner = self.write();
-            let reset = UiProcessInner::new(inner.ui_ctx.clone(), inner.actor.clone());
+            let mut reset = UiProcessInner::new(inner.ui_ctx.clone(), inner.actor.clone());
+            // What the embedding page set stays (view mode, camera settings and controls).
+            reset.ui_mode = inner.ui_mode;
+            reset.controls.settings = inner.controls.settings.clone();
+            reset.splat_scale = inner.splat_scale;
             *inner = reset;
         }
 
@@ -327,7 +331,11 @@ impl UiProcess {
 
     pub fn reset_session(&self) {
         let mut inner = self.write();
-        *inner = UiProcessInner::new(inner.ui_ctx.clone(), inner.actor.clone());
+        let mut reset = UiProcessInner::new(inner.ui_ctx.clone(), inner.actor.clone());
+        reset.ui_mode = inner.ui_mode;
+        reset.controls.settings = inner.controls.settings.clone();
+        reset.splat_scale = inner.splat_scale;
+        *inner = reset;
         inner.session_reset_requested = true;
     }
 

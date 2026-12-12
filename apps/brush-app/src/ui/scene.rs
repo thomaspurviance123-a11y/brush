@@ -1013,7 +1013,8 @@ impl AppPane for ScenePanel {
                 egui::Vec2::new(size.x as f32, size.y as f32),
                 egui::Sense::drag(),
             );
-            if interactive {
+            // An embedding page that set host controls keeps the view interactive.
+            if interactive || process.get_cam_settings().controls.is_some() {
                 process.tick_controls(&response, ui);
             }
 
