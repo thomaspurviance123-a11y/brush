@@ -3,7 +3,7 @@ use brush_async::Actor;
 use brush_process::{RunningProcess, message::ProcessMessage, slot::Slot};
 use brush_render::{camera::Camera, gaussian_splats::Splats, kernels::camera_model::CameraModel};
 use egui::{Response, TextureHandle};
-use glam::{Affine3A, Quat, Vec3};
+use glam::{Affine3A, Mat3, Quat, Vec3};
 use std::sync::RwLock;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
@@ -184,7 +184,12 @@ impl UiProcess {
         let view_local_to_world = new_view_mat.inverse();
         let (_, rot, translate) = view_local_to_world.to_scale_rotation_translation();
         inner.controls.position = translate;
-        inner.controls.rotation = rot;
+        // Orbiting keeps a photo's roll, so a host app's viewport starts upright.
+        inner.controls.rotation = if inner.controls.settings.controls.is_some() {
+            without_roll(rot)
+        } else {
+            rot
+        };
         inner.repaint();
     }
 
@@ -416,5 +421,36 @@ impl UiProcessInner {
         let position = focal_point - rotation * Vec3::Z * focus_distance;
         self.set_camera_transform(position, rotation);
         self.controls.focus_distance = focus_distance;
+    }
+}
+
+/// The same view direction with the horizon level (-Y is up).
+fn without_roll(rotation: Quat) -> Quat {
+    let forward = rotation * Vec3::Z;
+    // Looking straight up or down there is no horizon to level.
+    let Some(right) = Vec3::Y
+        .cross(forward)
+        .try_normalize()
+        .filter(|_| forward.y.abs() < 0.99)
+    else {
+        return rotation;
+    };
+    Quat::from_mat3(&Mat3::from_cols(right, forward.cross(right), forward))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_roll;
+    use glam::{Quat, Vec3};
+
+    #[test]
+    fn without_roll_keeps_the_direction() {
+        let level = Quat::from_rotation_y(1.1) * Quat::from_rotation_x(-0.5);
+        for roll in [0.0, 0.3, -1.57, 3.0] {
+            let got = without_roll(level * Quat::from_rotation_z(roll));
+            assert!((got * Vec3::Z).distance(level * Vec3::Z) < 1e-4);
+            assert!((got * Vec3::X).y.abs() < 1e-4, "horizon is tilted");
+            assert!((got * Vec3::Y).y > 0.0, "upside down");
+        }
     }
 }
