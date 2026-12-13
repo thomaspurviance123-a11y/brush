@@ -21,6 +21,11 @@ pub struct ProcessConfig {
     /// Save the rendered eval images to disk. Uses export-path for the file location.
     #[arg(long, help_heading = "Process options", default_value = "false")]
     pub eval_save_to_disk: bool,
+    /// After the last eval, align each eval camera to the finished splats with this
+    /// many steps and score again. Splats stay untouched. Needed for a fair score
+    /// when the training cameras were refined. 0 disables.
+    #[arg(long, help_heading = "Process options", default_value = "0")]
+    pub eval_align_steps: u32,
     /// Export every this many steps.
     #[arg(
         long,

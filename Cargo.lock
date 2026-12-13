@@ -1148,6 +1148,7 @@ dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.3",
  "glam",
+ "image",
  "log",
  "rand 0.10.4",
  "rerun",

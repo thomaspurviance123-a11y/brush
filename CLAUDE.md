@@ -23,5 +23,7 @@ Fork of github.com/ArthurBrussee/brush (Apache-2.0). Branch `viewerstudio` = wha
 - After changing the web build, ViewerStudio's vendored copy must be updated (see ViewerStudio CLAUDE.md).
 
 ## Next work (agreed): training quality vs Postshot
-- Camera pose refinement during training, per-photo exposure compensation, longer splat growth / better growth
+- Done: camera pose refinement (`lr-pose`, 0.1 = on; score with `--eval-align-steps 100`, plain eval scores are
+  misleading once training cameras move).
+- Haze (half-transparent splats in front of a camera) in scenes with few photos, per-photo exposure compensation, longer splat growth / better growth
   defaults (ViewerStudio currently sends growth-stop-iter = 55 % of steps, select fraction 0.4, threshold 0.0018).

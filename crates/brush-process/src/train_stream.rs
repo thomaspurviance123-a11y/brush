@@ -10,13 +10,15 @@ use brush_dataset::{
     scene::Scene,
     scene_loader::{GpuResident, SceneLoader},
 };
+use brush_render::bounding_box::BoundingBox;
 use brush_render::gaussian_splats::{SplatRenderMode, Splats};
 use brush_rerun::visualize_tools::VisualizeTools;
 use brush_train::{
     RandomSplatsConfig, create_random_splats,
-    eval::eval_stats,
+    eval::{align_camera, eval_stats},
     lod::{compute_pup_scores, decimate_to_count},
     msg::RefineStats,
+    pose::turn_degrees,
     to_init_splats,
     train::{BOUND_PERCENTILE, SplatTrainer, get_splat_bounds},
 };
@@ -425,6 +427,23 @@ pub(crate) async fn train_stream(
                 );
             }
 
+            let align_steps = train_stream_config.process_config.eval_align_steps;
+            if iter == training_steps && align_steps > 0 {
+                let result = align_eval_cameras(
+                    device,
+                    splats.clone(),
+                    trainer.bounds(),
+                    eval_scene,
+                    align_steps,
+                    save_path.as_ref().map(|p| p.join("aligned")),
+                )
+                .await
+                .with_context(|| "Aligning eval cameras failed");
+                if let Err(error) = result {
+                    emitter.emit(ProcessMessage::Warning { error }).await;
+                }
+            }
+
             let eval = run_eval(
                 device,
                 emitter,
@@ -615,6 +634,65 @@ mod tests {
     }
 }
 
+/// Scores the eval views again after aligning each camera to the finished
+/// splats, so the score no longer includes the eval cameras' own error.
+async fn align_eval_cameras(
+    device: &burn::tensor::Device,
+    splats: Splats,
+    bounds: BoundingBox,
+    eval_scene: &Scene,
+    steps: u32,
+    save_path: Option<PathBuf>,
+) -> Result<(), anyhow::Error> {
+    let (mut psnr, mut ssim) = (0.0, 0.0);
+    for view in eval_scene.views.iter() {
+        brush_async::yield_now().await;
+        let img = view.image.load().await?;
+        let alpha_mode = view.image.alpha_mode();
+        let depth = view
+            .camera
+            .position
+            .distance(bounds.center)
+            .max(bounds.median_size());
+        let camera = align_camera(
+            &splats,
+            view.camera,
+            img.clone(),
+            alpha_mode,
+            depth,
+            steps,
+            device,
+        )
+        .await?;
+        let sample = eval_stats(splats.clone(), &camera, img, alpha_mode, device).await?;
+        let view_psnr = sample.psnr.clone().into_scalar_async::<f32>().await?;
+        let view_ssim = sample.ssim.clone().into_scalar_async::<f32>().await?;
+        log::info!(
+            "Aligned view {}: PSNR {view_psnr:.3}, SSIM {view_ssim:.4}, turn {:.4} deg, move {:.5}",
+            view.image.path().display(),
+            turn_degrees(view.camera.rotation, camera.rotation),
+            view.camera.position.distance(camera.position),
+        );
+        psnr += view_psnr;
+        ssim += view_ssim;
+
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(path) = &save_path {
+            let path = eval_output_path(path, steps, view.image.path())?;
+            sample.save_to_disk(&path).await?;
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = &save_path;
+    }
+    let count = eval_scene.views.len().max(1) as f32;
+    log::info!(
+        "Aligned eval: PSNR {:.4}, SSIM {:.5}",
+        psnr / count,
+        ssim / count
+    );
+    Ok(())
+}
+
 async fn run_eval(
     device: &burn::tensor::Device,
     emitter: &Emitter,
@@ -649,8 +727,14 @@ async fn run_eval(
         .context("Failed to run eval for sample.")?;
 
         count += 1;
-        psnr += sample.psnr.clone().into_scalar_async::<f32>().await?;
-        ssim += sample.ssim.clone().into_scalar_async::<f32>().await?;
+        let view_psnr = sample.psnr.clone().into_scalar_async::<f32>().await?;
+        let view_ssim = sample.ssim.clone().into_scalar_async::<f32>().await?;
+        log::info!(
+            "Eval view iter {iter} {}: PSNR {view_psnr:.3}, SSIM {view_ssim:.4}",
+            view.image.path().display()
+        );
+        psnr += view_psnr;
+        ssim += view_ssim;
 
         #[cfg(not(target_family = "wasm"))]
         if let Some(path) = &save_path {

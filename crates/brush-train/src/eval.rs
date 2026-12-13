@@ -1,12 +1,15 @@
 #[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 
+use crate::pose::{PoseState, pixel_steps, pose_gradient};
 use anyhow::Result;
 use brush_dataset::scene::view_to_packed_data;
-use brush_loss::{ImageLossConfig, image_loss_eval, psnr_from_mse};
+use brush_loss::{ImageLossConfig, image_loss, image_loss_eval, psnr_from_mse};
+use brush_render::bwd;
 use brush_render::camera::Camera;
 use brush_render::gaussian_splats::Splats;
 use brush_render::{AlphaMode, RenderAux, TextureMode, render_splats};
+use burn::module::Module;
 use burn::tensor::{Device, Int, Tensor, s};
 use glam::Vec3;
 use image::DynamicImage;
@@ -60,6 +63,78 @@ pub async fn eval_stats(
         rendered: render_rgb,
         render_aux,
     })
+}
+
+/// Move `camera` to where `splats` match the photo best. Only the pose changes,
+/// so the score afterwards measures the splats and not the camera's error.
+/// `depth` is the typical distance to the subject.
+pub async fn align_camera(
+    splats: &Splats,
+    camera: Camera,
+    gt_img: DynamicImage,
+    alpha_mode: AlphaMode,
+    depth: f32,
+    steps: u32,
+    device: &Device,
+) -> Result<Camera> {
+    // A coarse pass first: at full size a camera that is a few pixels off can get
+    // stuck where the background fits and the subject doesn't.
+    let coarse = gt_img.width().min(gt_img.height()) / 4;
+    let mut camera = camera;
+    if coarse >= 256 {
+        let small = gt_img.resize_exact(
+            gt_img.width() / 4,
+            gt_img.height() / 4,
+            image::imageops::FilterType::Triangle,
+        );
+        camera = align_at_size(splats, camera, small, alpha_mode, depth, steps, device).await?;
+    }
+    align_at_size(splats, camera, gt_img, alpha_mode, depth, steps, device).await
+}
+
+async fn align_at_size(
+    splats: &Splats,
+    camera: Camera,
+    gt_img: DynamicImage,
+    alpha_mode: AlphaMode,
+    depth: f32,
+    steps: u32,
+    device: &Device,
+) -> Result<Camera> {
+    const START_PX: f32 = 0.2;
+    const END_PX: f32 = 0.01;
+
+    let res = glam::uvec2(gt_img.width(), gt_img.height());
+    let (gt_packed, _has_alpha) = view_to_packed_data(gt_img, alpha_mode);
+    let gt_packed: Tensor<2, Int> = Tensor::from_data(gt_packed, &device.clone().inner());
+    let mut pose = PoseState::new(&camera);
+
+    for step in 0..steps {
+        let camera = pose.apply_to(camera);
+        let diff_splats = splats.clone().train();
+        let out = bwd::render_splats(diff_splats.clone(), &camera, res, Vec3::ZERO).await;
+        let cfg = ImageLossConfig {
+            l1_weight: 0.8,
+            ssim_weight: -0.2,
+            composite_bg: None,
+            mask: false,
+            alpha_weight: 0.0,
+        };
+        let grads = image_loss(out.img, gt_packed.clone(), cfg).backward();
+        let Some(grad) = diff_splats.transforms.grad(&grads) else {
+            break;
+        };
+        let transforms = diff_splats.transforms.val().inner();
+        let grad: Vec<f32> = pose_gradient(transforms, grad, camera.position)
+            .into_data_async()
+            .await?
+            .try_into_vec()?;
+        let px = START_PX * (END_PX / START_PX).powf(step as f32 / steps as f32);
+        let (angle, shift) = pixel_steps(&camera, res, depth);
+        let grad = grad.as_slice().try_into()?;
+        pose.update(grad, px * angle, px * shift);
+    }
+    Ok(pose.apply_to(camera))
 }
 
 impl EvalSample {
