@@ -111,7 +111,14 @@ impl EmbeddedApp {
         &self,
         canvas: web_sys::HtmlCanvasElement,
     ) -> Result<(), wasm_bindgen::JsValue> {
-        brush_process::burn_init_setup().await;
+        // The GPU setup outlives the app: registering it again when the page
+        // opens the view a second time panics.
+        static GPU_SETUP: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        GPU_SETUP
+            .get_or_init(async || {
+                brush_process::burn_init_setup().await;
+            })
+            .await;
         self.runner
             .start(
                 canvas,
