@@ -5,6 +5,7 @@ use crate::{
     config::TrainConfig,
     msg::{RefineStats, TrainStepStats},
     multinomial::multinomial_sample,
+    pose::{POSE_START_STEP, PoseRefiner, pixel_steps, pose_gradient},
     quat_vec::quaternion_vec_multiply,
     splat_init::bounds_from_pos,
     stats::RefineRecord,
@@ -94,6 +95,8 @@ pub struct SplatTrainer {
     gt_cache_bytes: u64,
     gt_cache_budget: u64,
     gt_resident: Option<std::sync::Arc<GpuResident>>,
+    /// Corrects the training cameras, if `config.lr_pose > 0`.
+    poses: Option<PoseRefiner>,
     #[cfg(not(target_family = "wasm"))]
     lpips: Option<lpips::LpipsModel>,
 }
@@ -189,6 +192,9 @@ impl SplatTrainer {
         #[cfg(not(target_family = "wasm"))]
         let lpips = (config.lpips_loss_weight > 0.0).then(|| lpips::load_vgg_lpips(device));
 
+        let poses = (config.lr_pose > 0.0)
+            .then(|| PoseRefiner::new(config.lr_pose, config.total_train_iters));
+
         Self {
             config,
             lr_mean_decay: decay,
@@ -206,6 +212,7 @@ impl SplatTrainer {
             gt_cache_bytes: 0,
             gt_cache_budget: 0,
             gt_resident: None,
+            poses,
             #[cfg(not(target_family = "wasm"))]
             lpips,
         }
@@ -232,6 +239,22 @@ impl SplatTrainer {
         self.view_cams = view_cams;
     }
 
+    /// The refined training cameras, to carry over to another trainer.
+    pub fn take_poses(&mut self) -> Option<PoseRefiner> {
+        self.poses.take()
+    }
+
+    pub fn set_poses(&mut self, poses: Option<PoseRefiner>) {
+        self.poses = poses;
+    }
+
+    /// Finish outstanding pose updates and return [`PoseRefiner::summary`].
+    pub async fn pose_summary(&mut self) -> Option<(f32, f32, f32)> {
+        let poses = self.poses.as_mut()?;
+        poses.flush().await;
+        poses.summary()
+    }
+
     pub async fn step(&mut self, batch: SceneBatch, splats: Splats) -> (Splats, TrainStepStats) {
         let mut splats = splats;
 
@@ -242,7 +265,10 @@ impl SplatTrainer {
         self.step_count += 1;
 
         let [img_h, img_w] = batch.img_size();
-        let camera = batch.camera;
+        let camera = match (self.poses.as_mut(), batch.view_index) {
+            (Some(poses), Some(view)) => poses.camera(view, batch.camera).await,
+            _ => batch.camera,
+        };
 
         let device = splats.device();
         let has_alpha = batch.has_alpha;
@@ -390,6 +416,20 @@ impl SplatTrainer {
                 coeffs_grad_sq,
             )
         };
+
+        if self.step_count > POSE_START_STEP
+            && let (Some(poses), Some(view)) = (self.poses.as_mut(), batch.view_index)
+            && let Some(grad) = splats.transforms.grad(&grads)
+        {
+            let transforms = splats.transforms.val().inner();
+            let grad = pose_gradient(transforms, grad, camera.position);
+            let depth = camera
+                .position
+                .distance(self.bounds.center)
+                .max(median_scale);
+            let steps = pixel_steps(&camera, img_size, depth);
+            poses.push(view, grad, self.step_count, steps);
+        }
 
         // The optimizer strips autodiff before stepping, so optimizer state
         // (scaling, momentum) lives on the inner device.

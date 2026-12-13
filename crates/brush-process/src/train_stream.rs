@@ -309,6 +309,7 @@ pub(crate) async fn train_stream(
             );
 
             let bounds = get_splat_bounds(splats.clone(), BOUND_PERCENTILE).await;
+            let poses = trainer.take_poses();
             trainer = SplatTrainer::new_seeded(
                 &train_stream_config.train_config,
                 device,
@@ -317,6 +318,7 @@ pub(crate) async fn train_stream(
             );
             trainer.set_view_cams(view_cams.clone());
             trainer.set_gpu_image_cache(resident.clone(), gpu_cache_size);
+            trainer.set_poses(poses);
 
             log::info!(
                 "LOD {current_lod}/{lod_levels}: Training for {lod_refine_steps} steps (image scale {:.0}%)",
@@ -416,6 +418,12 @@ pub(crate) async fn train_stream(
                 .process_config
                 .eval_save_to_disk
                 .then(|| export_path.clone());
+
+            if let Some((turn, shift, drift)) = trainer.pose_summary().await {
+                log::info!(
+                    "Camera poses iter {iter}: median turn {turn:.4} deg, median move {shift:.5}, shared drift {drift:.5}"
+                );
+            }
 
             let eval = run_eval(
                 device,
