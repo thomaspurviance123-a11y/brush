@@ -195,6 +195,27 @@ impl EmbeddedApp {
     /// change; the rest keep Brush's defaults.
     #[wasm_bindgen]
     pub fn train(&self, url: &str, config_json: &str) -> Result<(), JsValue> {
+        self.start_training(DataSource::Url(url.to_owned()), config_json)
+    }
+
+    /// Like `train`, on files the page holds: `paths[i]` is the path of
+    /// `files[i]` in the dataset. They are read when needed, so the dataset may
+    /// be larger than the wasm heap.
+    #[wasm_bindgen]
+    pub fn train_files(
+        &self,
+        paths: Vec<String>,
+        files: Vec<web_sys::Blob>,
+        config_json: &str,
+    ) -> Result<(), JsValue> {
+        if paths.len() != files.len() {
+            return Err(JsValue::from_str("Each file needs a path"));
+        }
+        let files = paths.into_iter().zip(files).collect();
+        self.start_training(DataSource::Blobs(files), config_json)
+    }
+
+    fn start_training(&self, source: DataSource, config_json: &str) -> Result<(), JsValue> {
         let base = serde_json::to_value(brush_process::config::TrainStreamConfig::default())
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         let patch: serde_json::Value =
@@ -216,7 +237,7 @@ impl EmbeddedApp {
         app.embed_units_per_meter = config.load_config.units_per_meter;
         app.embed_status = crate::ui::app::EmbedStatus { state: "loading".into(), ..Default::default() };
         app.context().connect_to_process(create_process(
-            DataSource::Url(url.to_owned()),
+            source,
             async move |_init| Some(config),
         ));
         Ok(())

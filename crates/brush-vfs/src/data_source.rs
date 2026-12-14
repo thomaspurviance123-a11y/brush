@@ -20,6 +20,10 @@ pub enum DataSource {
     #[cfg(target_family = "wasm")]
     #[serde(skip)]
     PickedDirectory(rrfd::wasm::DirectoryHandle, String),
+    /// Files the host page holds, with their paths in the dataset.
+    #[cfg(target_family = "wasm")]
+    #[serde(skip)]
+    Blobs(Vec<(String, web_sys::Blob)>),
 }
 
 // Implement FromStr to allow Clap to parse string arguments into DataSource
@@ -46,6 +50,8 @@ impl fmt::Display for DataSource {
             Self::Path(_) => write!(f, "Path"),
             #[cfg(target_family = "wasm")]
             Self::PickedDirectory(_, name) => write!(f, "{name}"),
+            #[cfg(target_family = "wasm")]
+            Self::Blobs(_) => write!(f, "Files"),
         }
     }
 }
@@ -100,6 +106,8 @@ impl DataSource {
             Self::PickedDirectory(handle, _) => {
                 Ok(Arc::new(BrushVfs::from_directory_handle(handle).await?))
             }
+            #[cfg(target_family = "wasm")]
+            Self::Blobs(files) => Ok(Arc::new(BrushVfs::from_blobs(files))),
         }
     }
 

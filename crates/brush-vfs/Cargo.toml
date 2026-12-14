@@ -28,6 +28,7 @@ web-sys = { workspace = true, features = [
     "RequestMode",
     "Response",
     "Headers",
+    "Blob",
     "File",
     "ReadableStream",
 ] }

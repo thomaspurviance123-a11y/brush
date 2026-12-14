@@ -96,6 +96,31 @@ where
     }
 }
 
+/// Reads a browser `Blob` (or `File`) piece by piece.
+#[cfg(target_family = "wasm")]
+fn blob_reader(blob: &web_sys::Blob) -> Box<dyn DynRead> {
+    use futures_util::StreamExt;
+    use tokio_util::io::StreamReader;
+    use wasm_bindgen::JsCast;
+
+    let stream = wasm_streams::ReadableStream::from_raw(blob.stream())
+        .into_stream()
+        .map(|result| {
+            result
+                .map_err(|e| Error::other(format!("{e:?}")))
+                .and_then(|chunk| {
+                    let array = chunk
+                        .dyn_into::<js_sys::Uint8Array>()
+                        .map_err(|_e| Error::new(io::ErrorKind::InvalidData, "Invalid chunk"))?;
+                    let mut data = vec![0u8; array.length() as usize];
+                    array.copy_to(&mut data);
+                    Ok(tokio_util::bytes::Bytes::from(data))
+                })
+        });
+
+    Box::new(BufReader::new(StreamReader::new(stream)))
+}
+
 enum VfsContainer {
     /// Raw data stored in memory (from zip files)
     InMemory {
@@ -111,6 +136,12 @@ enum VfsContainer {
     Directory {
         dir_handle: rrfd::wasm::DirectoryHandle,
     },
+    /// Files the embedding page holds - read on demand, so a large dataset
+    /// doesn't have to fit in the wasm heap.
+    #[cfg(target_family = "wasm")]
+    Blobs {
+        entries: HashMap<PathBuf, web_sys::Blob>,
+    },
 }
 
 impl Debug for VfsContainer {
@@ -119,6 +150,8 @@ impl Debug for VfsContainer {
             Self::InMemory { .. } => f.debug_struct("InMemory").finish(),
             Self::Streaming { .. } => f.debug_struct("Streaming").finish(),
             Self::Directory { .. } => f.debug_struct("Directory").finish(),
+            #[cfg(target_family = "wasm")]
+            Self::Blobs { .. } => f.debug_struct("Blobs").finish(),
         }
     }
 }
@@ -278,6 +311,19 @@ impl BrushVfs {
         })
     }
 
+    #[cfg(target_family = "wasm")]
+    pub fn from_blobs(files: Vec<(String, web_sys::Blob)>) -> Self {
+        let entries: HashMap<_, _> = files
+            .into_iter()
+            .map(|(path, blob)| (PathBuf::from(path).clean(), blob))
+            .collect();
+        let paths = entries.keys().cloned().collect::<Vec<_>>();
+        Self {
+            lookup: lookup_from_paths(&paths),
+            container: VfsContainer::Blobs { entries },
+        }
+    }
+
     pub fn files_with_extension<'a>(
         &'a self,
         extension: &'a str,
@@ -358,10 +404,6 @@ impl BrushVfs {
             }
             #[cfg(target_family = "wasm")]
             VfsContainer::Directory { dir_handle } => {
-                use futures_util::StreamExt;
-                use tokio_util::io::StreamReader;
-                use wasm_bindgen::JsCast;
-
                 let file = dir_handle.get_file(path).await.map_err(|_e| {
                     Error::new(
                         io::ErrorKind::NotFound,
@@ -369,24 +411,11 @@ impl BrushVfs {
                     )
                 })?;
 
-                let stream = wasm_streams::ReadableStream::from_raw(file.stream())
-                    .into_stream()
-                    .map(|result| {
-                        result
-                            .map_err(|e| Error::other(format!("{e:?}")))
-                            .and_then(|chunk| {
-                                let array =
-                                    chunk.dyn_into::<js_sys::Uint8Array>().map_err(|_e| {
-                                        Error::new(io::ErrorKind::InvalidData, "Invalid chunk")
-                                    })?;
-                                let mut data = vec![0u8; array.length() as usize];
-                                array.copy_to(&mut data);
-                                Ok(tokio_util::bytes::Bytes::from(data))
-                            })
-                    });
-
-                let reader: Box<dyn DynRead> = Box::new(BufReader::new(StreamReader::new(stream)));
-                Ok(reader)
+                Ok(blob_reader(&file))
+            }
+            #[cfg(target_family = "wasm")]
+            VfsContainer::Blobs { entries } => {
+                Ok(blob_reader(entries.get(path).expect("Unreachable")))
             }
         }
     }
@@ -424,7 +453,7 @@ impl BrushVfs {
             #[cfg(not(target_family = "wasm"))]
             VfsContainer::Directory { base_path } => Some(base_path.clone()),
             #[cfg(target_family = "wasm")]
-            VfsContainer::Directory { .. } => None,
+            VfsContainer::Directory { .. } | VfsContainer::Blobs { .. } => None,
         }
     }
 }
