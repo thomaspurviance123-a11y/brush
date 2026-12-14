@@ -32,6 +32,10 @@ pub enum RasterPass {
     Forward,
     /// Forward + backward bookkeeping (training). Hard cutoff.
     Backward,
+    /// Like `Backward`, but the SH gradient stays compact: one row per visible
+    /// splat behind a zero row, to be read through
+    /// `SplatOutputDiff::compact_from_global`. Saves the dense `[N, C, 3]` copy.
+    BackwardCompactSh,
     /// Backward + C^1 smoothstep around the alpha=1/255 cutoff. Test-only:
     /// makes the analytical backward agree with finite-diff at the cutoff,
     /// at the cost of a sub-1/255 forward shift on edge pixels.
@@ -44,6 +48,9 @@ impl RasterPass {
     }
     pub const fn smooth_cutoff(self) -> bool {
         matches!(self, Self::BackwardSmoothCutoff)
+    }
+    pub const fn compact_sh(self) -> bool {
+        matches!(self, Self::BackwardCompactSh)
     }
 }
 

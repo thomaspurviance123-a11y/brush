@@ -78,6 +78,15 @@ pub fn resolve_to_cube_float<const D: usize>(tensor: Tensor<D>) -> CubeTensor {
         .expect("Failed to resolve fusion tensor")
 }
 
+/// [`resolve_to_cube_float`] for integer tensors.
+pub fn resolve_to_cube_int<const D: usize>(tensor: Tensor<D, Int>) -> CubeTensor {
+    let fusion = unwrap_wgpu_int(tensor);
+    let client = fusion.client.clone();
+    client
+        .resolve_tensor_int::<MainBackendBase>(fusion)
+        .expect("Failed to resolve fusion tensor")
+}
+
 impl SplatOps for Fusion<CubeBackend> {
     async fn render(
         camera: &Camera,

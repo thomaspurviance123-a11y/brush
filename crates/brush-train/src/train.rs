@@ -1,7 +1,7 @@
 use std::f32::consts::FRAC_1_SQRT_2;
 
 use crate::{
-    adam_scaled::{AdamScaled, AdamState},
+    adam_scaled::{AdamScaled, AdamState, MomentumState},
     config::TrainConfig,
     msg::{RefineStats, TrainStepStats},
     multinomial::multinomial_sample,
@@ -13,8 +13,8 @@ use crate::{
 use brush_dataset::scene::SceneBatch;
 use brush_dataset::scene_loader::GpuResident;
 use brush_loss::{ImageLossConfig, image_loss};
-use brush_render::bwd::render_splats;
-use brush_render::gaussian_splats::Splats;
+use brush_render::bwd::render_splats_with_pass;
+use brush_render::gaussian_splats::{RasterPass, Splats};
 use brush_render::{AlphaMode, bounding_box::BoundingBox, sh::sh_coeffs_for_degree};
 use burn::{
     module::Param,
@@ -56,13 +56,12 @@ fn step_param<const D: usize>(
     param: Param<Tensor<D>>,
     state: &mut AdamState<D>,
     grads: &mut Gradients,
-    grad_sq_mean: Option<Tensor<D>>,
 ) -> Param<Tensor<D>> {
     param.map(|t| {
         let Some(grad) = t.grad_remove(grads) else {
             return t;
         };
-        let stepped = adam.step(lr, t.inner(), &grad, grad_sq_mean, state);
+        let stepped = adam.step(lr, t.inner(), &grad, state);
         Tensor::from_inner(stepped).require_grad()
     })
 }
@@ -221,7 +220,11 @@ impl SplatTrainer {
     /// Keep training images on the GPU after their first use, up to
     /// `budget_bytes`, and tell the loader through `resident` which ones it
     /// no longer needs to decode. The same `resident` must go to the loader.
-    pub fn set_gpu_image_cache(&mut self, resident: std::sync::Arc<GpuResident>, budget_bytes: u64) {
+    pub fn set_gpu_image_cache(
+        &mut self,
+        resident: std::sync::Arc<GpuResident>,
+        budget_bytes: u64,
+    ) {
         self.gt_cache.clear();
         self.gt_cache_bytes = 0;
         self.gt_cache_budget = budget_bytes;
@@ -279,7 +282,10 @@ impl SplatTrainer {
         // backend so it doesn't inherit the autodiff device's residual
         // checkpointing flag (the LPIPS `unpack_gt_rgb` path, via
         // `unwrap_wgpu_int`, expects a clean Wgpu tensor).
-        let cached_gt = batch.view_index.and_then(|i| self.gt_cache.get(&i)).cloned();
+        let cached_gt = batch
+            .view_index
+            .and_then(|i| self.gt_cache.get(&i))
+            .cloned();
         let gt_packed: Tensor<2, Int> = if let Some(gt) = cached_gt {
             gt
         } else {
@@ -327,14 +333,20 @@ impl SplatTrainer {
             loss_inner,
             refine_weight,
             max_radius,
-            coeffs_grad_sq,
+            compact_from_global,
         ) = {
             // The splats already carry their 3D-filter floor (set at refine);
             // the render path folds it in. Optimizer/refine work on raw params.
             let render_input = splats.clone();
-            let diff_out = render_splats(render_input, &camera, img_size, background)
-                .instrument(trace_span!("Forward"))
-                .await;
+            let diff_out = render_splats_with_pass(
+                render_input,
+                &camera,
+                img_size,
+                background,
+                RasterPass::BackwardCompactSh,
+            )
+            .instrument(trace_span!("Forward"))
+            .await;
 
             let pred_image = diff_out.img;
             let refine_weight_holder = diff_out.refine_weight_holder;
@@ -398,12 +410,6 @@ impl SplatTrainer {
                 .grad_remove(&mut grads)
                 .expect("XY gradients need to be calculated.")
                 .without_autodiff();
-            // Reduced in the backward off the compact rows, so the dense SH
-            // gradient never gets squared just to be summed away.
-            let coeffs_grad_sq = diff_out
-                .coeffs_grad_sq_holder
-                .grad_remove(&mut grads)
-                .map(Tensor::without_autodiff);
 
             (
                 grads,
@@ -413,7 +419,7 @@ impl SplatTrainer {
                 loss_inner,
                 refine_weight,
                 max_radius,
-                coeffs_grad_sq,
+                diff_out.compact_from_global,
             )
         };
 
@@ -434,27 +440,25 @@ impl SplatTrainer {
         // The optimizer strips autodiff before stepping, so optimizer state
         // (scaling, momentum) lives on the inner device.
         let opt_device = device.clone().inner();
-        let optimizer =
-            self.optim.get_or_insert_with(|| {
-                let sh_degree = splats.sh_degree();
-                let num_coeffs = sh_coeffs_for_degree(sh_degree) as usize;
+        let optimizer = self.optim.get_or_insert_with(|| {
+            let sh_degree = splats.sh_degree();
+            let num_coeffs = sh_coeffs_for_degree(sh_degree) as usize;
 
-                // DC (band 0) uses full LR; bands 1+ are scaled down.
-                let mut scales = vec![1.0f32; num_coeffs];
-                let rest_scale = 1.0 / self.config.lr_coeffs_sh_scale;
-                for s in &mut scales[1..] {
-                    *s = rest_scale;
-                }
-                let sh_lr_scales = Tensor::<1>::from_floats(scales.as_slice(), &opt_device)
-                    .reshape([1, num_coeffs as i32, 1]);
+            let num_splats = splats.num_splats() as usize;
+            // Updated in place every step, so each needs a buffer of its own.
+            let sh_momentum = MomentumState {
+                moment_1: Tensor::zeros([num_splats, num_coeffs, 3], &opt_device),
+                moment_2: Tensor::zeros([num_splats, 1, 1], &opt_device),
+                time: 0,
+            };
 
-                SplatOptim {
-                    adam: AdamScaled::new(1e-15),
-                    transforms: AdamState::new(None, false),
-                    sh_coeffs: AdamState::new(Some(sh_lr_scales), true),
-                    opacities: AdamState::new(None, false),
-                }
-            });
+            SplatOptim {
+                adam: AdamScaled::new(1e-15),
+                transforms: AdamState::new(),
+                sh_coeffs: AdamState::with_momentum(sh_momentum),
+                opacities: AdamState::new(),
+            }
+        });
 
         optimizer.transforms.scaling = Some(lr_scaling);
 
@@ -466,18 +470,21 @@ impl SplatTrainer {
                     splats.transforms,
                     &mut optimizer.transforms,
                     &mut grads,
-                    None,
                 )
             });
-            splats.sh_coeffs = trace_span!("SH Coeffs step").in_scope(|| {
-                step_param(
-                    &optimizer.adam,
-                    self.config.lr_coeffs_dc,
-                    splats.sh_coeffs,
-                    &mut optimizer.sh_coeffs,
-                    &mut grads,
-                    coeffs_grad_sq,
-                )
+            trace_span!("SH Coeffs step").in_scope(|| {
+                let sh = splats.sh_coeffs.val();
+                if let Some(grad) = sh.grad_remove(&mut grads) {
+                    // DC (band 0) uses full LR; bands 1+ are scaled down.
+                    let lr = self.config.lr_coeffs_dc as f32;
+                    optimizer.adam.step_sh_in_place(
+                        [lr, lr / self.config.lr_coeffs_sh_scale],
+                        &sh.inner(),
+                        grad,
+                        compact_from_global,
+                        &mut optimizer.sh_coeffs,
+                    );
+                }
             });
             splats.raw_opacities = trace_span!("Opacity step").in_scope(|| {
                 step_param(
@@ -486,7 +493,6 @@ impl SplatTrainer {
                     splats.raw_opacities,
                     &mut optimizer.opacities,
                     &mut grads,
-                    None,
                 )
             });
             splats
@@ -548,6 +554,9 @@ impl SplatTrainer {
         // floor is attached at the end (below), once positions/count are known.
         let splats = splats.bake_min_scale();
         let device = splats.device();
+        // Refine holds old and new tables at once, so first give back what only
+        // the training steps needed.
+        device.memory_cleanup();
 
         let refiner = self
             .refine_record
@@ -562,6 +571,7 @@ impl SplatTrainer {
             .optim
             .take()
             .expect("Can only refine after optimizer is initialized");
+
         let alpha_mask = splats.opacities().lower_elem(MIN_OPACITY);
         let scales = splats.scales();
 
@@ -608,6 +618,7 @@ impl SplatTrainer {
 
         let (mut splats, refiner, pruned_count) =
             prune_points(splats, &mut optim, refiner, prune_mask).await;
+
         let mut split_inds = HashSet::new();
 
         // Always replace dead gaussians, so that the pruned budget is reused.

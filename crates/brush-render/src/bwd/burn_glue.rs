@@ -207,7 +207,9 @@ impl<B: Backend + SplatBwdOps> Backward<B, NUM_BWD_ARGS> for RenderBackwards {
         }
 
         if let Some(node) = coeffs_parent {
-            grads.register::<B>(node.id, dense(splat_grads.v_coeffs));
+            let v_coeffs = splat_grads.v_coeffs;
+            let compact = state.pass.compact_sh();
+            grads.register::<B>(node.id, if compact { v_coeffs } else { dense(v_coeffs) });
         }
 
         if let Some(node) = raw_opacity_parent {
@@ -218,7 +220,10 @@ impl<B: Backend + SplatBwdOps> Backward<B, NUM_BWD_ARGS> for RenderBackwards {
         // coefficients. Reducing the compact rows and gathering the small
         // result skips squaring the dense `[N, coeffs, 3]` gradient, which
         // burn will not fuse into the reduce that consumes it.
-        if let Some(node) = coeffs_grad_sq_parent {
+        // With compact rows the optimizer does that itself.
+        if let Some(node) = coeffs_grad_sq_parent
+            && !state.pass.compact_sh()
+        {
             let coeffs = state.project_uniforms.sh_degree;
             let trailing = (sh_coeffs_for_degree(coeffs) * 3) as f32;
             let sq = B::float_mul(compact_coeffs.clone(), compact_coeffs);
@@ -247,6 +252,8 @@ pub struct SplatOutputDiff {
     /// This statistic is for one render/backward; it cannot be added across
     /// renders to obtain the mean square of an accumulated SH gradient.
     pub coeffs_grad_sq_holder: Tensor<3>,
+    /// Row of each splat in the compact gradients; 0 (the zero row) if culled.
+    pub compact_from_global: Tensor<1, burn::tensor::Int>,
 }
 
 /// Render splats on a differentiable device.
@@ -330,6 +337,7 @@ pub async fn render_splats_with_pass(
         opacities: Tensor::from_dispatch(output.aux.opacities).without_autodiff(),
         refine_weight_holder,
         coeffs_grad_sq_holder,
+        compact_from_global: Tensor::from_dispatch(output.compact_from_global),
     }
 }
 

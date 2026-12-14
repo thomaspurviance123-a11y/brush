@@ -1,15 +1,15 @@
-use burn::tensor::{ElementConversion, Tensor};
+use brush_render::sh_adam::{self, ShAdamStep};
+use burn::tensor::{ElementConversion, Int, Tensor};
 
-/// Adam with per-parameter second-moment reduction (via [`AdamState::reduce_moment_2`])
-/// and per-component learning-rate scaling (via [`AdamState::scaling`]).
+/// Adam with per-component learning-rate scaling (via [`AdamState::scaling`])
+/// and an in-place step for the SH coefficients
+/// ([`AdamScaled::step_sh_in_place`]).
 ///
-/// Hand-rolled rather than built on burn's `Adam`, which has neither the
-/// per-component LR scaling nor the second-moment reduction below. The
+/// Hand-rolled rather than built on burn's `Adam`, which has neither. The
 /// trainer also edits momentum tensors in place during refine (split/prune)
 /// and swaps the transforms LR scaling every step; burn's low-level
 /// `Optimizer` trait does now hand back live `Tensor` state rather than only
-/// serialized records, so that part is no longer a blocker — the two missing
-/// behaviours are what keep this separate.
+/// serialized records, so that part is no longer a blocker.
 #[derive(Clone)]
 pub(crate) struct AdamScaled {
     beta_1: f32,
@@ -17,9 +17,9 @@ pub(crate) struct AdamScaled {
     epsilon: f32,
 }
 
-/// Per-parameter momentum state. When `reduce_moment_2` is set on the owning
-/// [`AdamState`], `moment_2` has size 1 in trailing dims; [`AdamState::map_momentum`]
-/// callers must stay shape-agnostic along those.
+/// Per-parameter momentum state. The SH coefficients share one second moment
+/// per splat, so their `moment_2` has size 1 in trailing dims;
+/// [`AdamState::map_momentum`] callers must stay shape-agnostic along those.
 #[derive(Clone)]
 pub(crate) struct MomentumState<const D: usize> {
     pub moment_1: Tensor<D>,
@@ -34,24 +34,26 @@ pub(crate) struct AdamState<const D: usize> {
     /// Per-component learning rate scaling (e.g. different LR for means vs
     /// rotations vs scales within the transforms tensor).
     pub scaling: Option<Tensor<D>>,
-    /// When true, the second moment is reduced to a scalar per row. Set by the
-    /// caller when initializing state for parameters where per-element variance
-    /// is not needed.
-    pub reduce_moment_2: bool,
 }
 
 impl<const D: usize> AdamState<D> {
-    pub fn new(scaling: Option<Tensor<D>>, reduce_moment_2: bool) -> Self {
+    pub fn new() -> Self {
         Self {
             momentum: None,
-            scaling,
-            reduce_moment_2,
+            scaling: None,
+        }
+    }
+
+    pub fn with_momentum(momentum: MomentumState<D>) -> Self {
+        Self {
+            momentum: Some(momentum),
+            scaling: None,
         }
     }
 
     /// Apply `map_fn` to both momentum tensors (no-op before the first step).
     /// `map_fn` must be shape-agnostic along trailing dims since `moment_2`
-    /// may have size-1 trailing dims under `reduce_moment_2`.
+    /// may have size-1 trailing dims (see [`MomentumState`]).
     pub fn map_momentum(&mut self, map_fn: impl Fn(Tensor<D>) -> Tensor<D>) {
         self.momentum = self.momentum.take().map(|mut moment| {
             moment.moment_1 = map_fn(moment.moment_1);
@@ -72,25 +74,14 @@ impl AdamScaled {
 
     /// One Adam step for a single parameter. `tensor` and `grad` live on the
     /// inner (non-autodiff) backend; `state` is updated in place.
-    ///
-    /// `grad_sq_mean` supplies the reduced second moment when the caller can
-    /// produce it more cheaply than squaring `grad`. It must equal what
-    /// `mean_trailing_dims(grad * grad)` would give, and is only read when
-    /// [`AdamState::reduce_moment_2`] is set.
     pub fn step<const D: usize>(
         &self,
         lr: f64,
         tensor: Tensor<D>,
         grad: &Tensor<D>,
-        grad_sq_mean: Option<Tensor<D>>,
         state: &mut AdamState<D>,
     ) -> Tensor<D> {
-        let (grad, momentum) = self.transform(
-            grad,
-            grad_sq_mean,
-            state.momentum.take(),
-            state.reduce_moment_2,
-        );
+        let (grad, momentum) = self.transform(grad, state.momentum.take());
         state.momentum = Some(momentum);
 
         let delta = if let Some(scale) = &state.scaling {
@@ -101,18 +92,44 @@ impl AdamScaled {
         tensor - delta
     }
 
+    /// One Adam step for the SH coefficients `[N, C, 3]`, with one second moment
+    /// per splat: the mean square of its gradient. Writes into `param` and the
+    /// momentum directly; see [`sh_adam`] for why and for the gradient's layout.
+    pub fn step_sh_in_place(
+        &self,
+        [lr_dc, lr_rest]: [f32; 2],
+        param: &Tensor<3>,
+        compact_grad: Tensor<3>,
+        compact_from_global: Tensor<1, Int>,
+        state: &mut AdamState<3>,
+    ) {
+        let momentum = state.momentum.as_mut().expect("SH momentum starts at zero");
+        momentum.time += 1;
+        let time = momentum.time as i32;
+        sh_adam::step_in_place(
+            param,
+            &momentum.moment_1,
+            &momentum.moment_2,
+            compact_grad,
+            compact_from_global,
+            ShAdamStep {
+                beta_1: self.beta_1,
+                beta_2: self.beta_2,
+                epsilon: self.epsilon,
+                correction_1: 1.0 - self.beta_1.powi(time),
+                correction_2: 1.0 - self.beta_2.powi(time),
+                lr_dc,
+                lr_rest,
+            },
+        );
+    }
+
     fn transform<const D: usize>(
         &self,
         grad: &Tensor<D>,
-        grad_sq_mean: Option<Tensor<D>>,
         momentum_state: Option<MomentumState<D>>,
-        reduce_moment_2: bool,
     ) -> (Tensor<D>, MomentumState<D>) {
-        let grad_sq_for_moment = if reduce_moment_2 && D > 1 {
-            grad_sq_mean.unwrap_or_else(|| mean_trailing_dims(grad.clone().powi_scalar(2)))
-        } else {
-            grad.clone().powi_scalar(2)
-        };
+        let grad_sq_for_moment = grad.clone().powi_scalar(2);
 
         let state = if let Some(mut state) = momentum_state {
             let factor = 1.0 - self.beta_1;
@@ -152,21 +169,64 @@ impl AdamScaled {
             .moment_2
             .clone()
             .mul_scalar(1f32 / (1f32 - self.beta_2.powi(time)));
-        // moment_2_corrected broadcasts when it has reduced trailing dims
         let grad = moment_1_corrected.div(moment_2_corrected.sqrt().add_scalar(self.epsilon));
         (grad, state)
     }
 }
 
-/// Reduce to a single mean per row by averaging across all trailing dims (1..D).
-/// Result has size 1 in each trailing dim so it broadcasts back to the full shape.
-fn mean_trailing_dims<const D: usize>(t: Tensor<D>) -> Tensor<D> {
-    debug_assert!(D > 1, "mean_trailing_dims requires D > 1");
-    let shape = t.dims();
-    let trailing_count: usize = shape[1..].iter().product();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::tensor::Distribution;
 
-    // Reduce over the trailing dims directly; a flatten + reshape would end
-    // burn's fusion block.
-    let dims: Vec<usize> = (1..D).collect();
-    t.sum_dims(&dims) / trailing_count as f32
+    /// The in-place SH step must do what the same step does as tensor ops.
+    #[tokio::test]
+    async fn sh_step_in_place_matches_tensor_ops() {
+        let device = burn::tensor::Device::from(brush_cube::test_helpers::test_device().await);
+        let (n, c, visible) = (1000, 16, 300);
+        let uniform = |shape: [usize; 3]| {
+            Tensor::<3>::random(shape, Distribution::Uniform(-1.0, 1.0), &device)
+        };
+        let adam = AdamScaled::new(1e-15);
+        let [lr_dc, lr_rest] = [0.002f32, 0.0001];
+        let param = uniform([n, c, 3]);
+        // A buffer of its own: `param` must keep the old values.
+        let in_place = param.clone() + 0.0;
+        let mut state = AdamState::with_momentum(MomentumState {
+            moment_1: Tensor::zeros([n, c, 3], &device),
+            moment_2: Tensor::zeros([n, 1, 1], &device),
+            time: 0,
+        });
+        // Every third splat is visible, the others read the zero row.
+        let rows: Vec<i32> = (0..n)
+            .map(|i| {
+                if i % 3 == 0 && i / 3 < visible {
+                    (i / 3 + 1) as i32
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let inv = Tensor::<1, Int>::from_data(rows.as_slice(), &device);
+        let lr = Tensor::<3>::full([1, 1, 1], lr_dc, &device);
+        let lr = Tensor::cat(vec![lr, Tensor::full([1, c - 1, 1], lr_rest, &device)], 1);
+
+        let mut expected = param;
+        let mut m1 = Tensor::<3>::zeros([n, c, 3], &device);
+        let mut m2 = Tensor::<3>::zeros([n, 1, 1], &device);
+        for t in 1..=3 {
+            let grad = uniform([visible, c, 3]) * 1e-4;
+            let grad = Tensor::cat(vec![Tensor::zeros([1, c, 3], &device), grad], 0);
+            let dense = grad.clone().select(0, inv.clone());
+            let sq = dense.clone().powi_scalar(2).sum_dims(&[1, 2]) / (c * 3) as f32;
+            m1 = m1 * 0.9 + dense * (1.0f32 - 0.9);
+            m2 = m2 * 0.999 + sq * (1.0f32 - 0.999);
+            let denom = (m2.clone() / (1.0f32 - 0.999f32.powi(t))).sqrt() + 1e-15;
+            expected = expected - m1.clone() / (1.0f32 - 0.9f32.powi(t)) / denom * lr.clone();
+            adam.step_sh_in_place([lr_dc, lr_rest], &in_place, grad, inv.clone(), &mut state);
+        }
+        let diff = (in_place - expected).abs().max();
+        let diff = diff.into_scalar_async::<f32>().await.unwrap();
+        assert!(diff < 1e-6, "largest difference {diff}");
+    }
 }

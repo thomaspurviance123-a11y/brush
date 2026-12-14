@@ -21,6 +21,7 @@ pub mod render_aux;
 pub mod shaders;
 
 pub mod sh;
+pub mod sh_adam;
 
 #[cfg(test)]
 mod tests;
