@@ -621,22 +621,6 @@ impl SplatTrainer {
 
         let mut split_inds = HashSet::new();
 
-        // Always replace dead gaussians, so that the pruned budget is reused.
-        if pruned_count > 0 {
-            // Replacement weighting: opacity × visibility.
-            let vis_f = refiner.vis_mask().float();
-            let resampled_weights = splats.opacities() * vis_f.clone();
-            let resampled_weights = resampled_weights
-                .into_data_async()
-                .await
-                .expect("Failed to get weights")
-                .try_into_vec::<f32>()
-                .expect("Failed to read weights");
-            let resampled_inds =
-                multinomial_sample(&mut self.rng, &resampled_weights, pruned_count);
-            split_inds.extend(resampled_inds);
-        }
-
         // Force-split splats that are too big on screen (every refine). Rather
         // than killing them (the old `kill_at_screen_size`), we split them and
         // shrink the children down to `split_at_screen_size` on screen — see
@@ -684,14 +668,12 @@ impl SplatTrainer {
             let grow_count =
                 (threshold_count as f32 * self.config.growth_select_fraction).round() as u32;
 
-            let sample_high_grad = grow_count.saturating_sub(pruned_count);
-
             // Saturating — cur_splats can exceed max_splats if the scene
             // was loaded above cap, and the u32 underflow would request
             // ~4B new splats.
             let cur_splats = splats.num_splats() + split_inds.len() as u32;
             let headroom = self.config.max_splats.saturating_sub(cur_splats);
-            let grow_count = sample_high_grad.min(headroom);
+            let grow_count = grow_count.min(headroom);
 
             // If still growing, sample from indices which are over the threshold.
             if grow_count > 0 {
@@ -708,6 +690,27 @@ impl SplatTrainer {
         }
 
         let num_split_high_grad = (split_inds.len() - pre_high_grad) as u32;
+
+        // Reuse what is left of the pruned budget. Splats that are too big or
+        // still badly fitted come first: at the cap this budget is all there
+        // is, and blurry areas would otherwise never get more detail.
+        let replace_count = pruned_count.saturating_sub(split_inds.len() as u32);
+        if replace_count > 0 {
+            // Replacement weighting: opacity × visibility.
+            let resampled_weights = splats.opacities() * refiner.vis_mask().float();
+            let mut resampled_weights = resampled_weights
+                .into_data_async()
+                .await
+                .expect("Failed to get weights")
+                .try_into_vec::<f32>()
+                .expect("Failed to read weights");
+            for ind in &split_inds {
+                resampled_weights[*ind as usize] = 0.0;
+            }
+            let resampled_inds =
+                multinomial_sample(&mut self.rng, &resampled_weights, replace_count);
+            split_inds.extend(resampled_inds);
+        }
         let refine_count = split_inds.len();
         // Per-splat max on-screen extent, used by `refine_splats` to cap the
         // split shrink so oversized splats' children land at `split_at_screen_size`.
