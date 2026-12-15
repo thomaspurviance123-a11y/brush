@@ -1,3 +1,4 @@
+// Modified by ViewerStudio (2026). Changes: see the git history at https://github.com/thomaspurviance123-a11y/brush
 //! One Adam step for the SH coefficients, written back into the buffers they
 //! came from.
 //!

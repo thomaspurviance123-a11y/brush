@@ -1,3 +1,4 @@
+// Modified by ViewerStudio (2026). Changes: see the git history at https://github.com/thomaspurviance123-a11y/brush
 use brush_render::{AlphaMode, bounding_box::BoundingBox, camera::Camera};
 use burn::tensor::TensorData;
 use glam::{Affine3A, Vec3, vec3};

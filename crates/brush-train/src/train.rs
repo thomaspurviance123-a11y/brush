@@ -1,3 +1,4 @@
+// Modified by ViewerStudio (2026). Changes: see the git history at https://github.com/thomaspurviance123-a11y/brush
 use std::f32::consts::FRAC_1_SQRT_2;
 
 use crate::{

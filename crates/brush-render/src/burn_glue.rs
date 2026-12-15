@@ -1,3 +1,4 @@
+// Modified by ViewerStudio (2026). Changes: see the git history at https://github.com/thomaspurviance123-a11y/brush
 #![allow(clippy::match_wildcard_for_single_variants)]
 
 use crate::fusion::bind;

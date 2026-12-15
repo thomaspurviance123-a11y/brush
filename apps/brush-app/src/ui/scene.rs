@@ -1,3 +1,4 @@
+// Modified by ViewerStudio (2026). Changes: see the git history at https://github.com/thomaspurviance123-a11y/brush
 use brush_process::DataSource;
 use brush_process::{create_process, message::ProcessMessage};
 use brush_render::camera::{focal_to_fov, fov_to_focal};

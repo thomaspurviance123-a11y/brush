@@ -1,3 +1,4 @@
+// Modified by ViewerStudio (2026). Changes: see the git history at https://github.com/thomaspurviance123-a11y/brush
 //! Adam step for the SH coefficients, in place (see [`crate::sh_adam`]).
 //!
 //! Two passes: one thread per splat reduces its gradient into the second

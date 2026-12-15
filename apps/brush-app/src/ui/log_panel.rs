@@ -1,3 +1,4 @@
+// Modified by ViewerStudio (2026). Changes: see the git history at https://github.com/thomaspurviance123-a11y/brush
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use web_time::{SystemTime, UNIX_EPOCH};

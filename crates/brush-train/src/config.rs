@@ -1,3 +1,4 @@
+// Modified by ViewerStudio (2026). Changes: see the git history at https://github.com/thomaspurviance123-a11y/brush
 use brush_render::gaussian_splats::SplatRenderMode;
 use clap::Parser;
 use serde::{Deserialize, Serialize};

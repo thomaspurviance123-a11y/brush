@@ -1,3 +1,4 @@
+// Modified by ViewerStudio (2026). Changes: see the git history at https://github.com/thomaspurviance123-a11y/brush
 //! Guards the fusion behaviour the kernel-boundary work bought.
 //!
 //! The backward writes one gradient row per visible splat and the render

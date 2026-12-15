@@ -1,3 +1,4 @@
+// Modified by ViewerStudio (2026). Changes: see the git history at https://github.com/thomaspurviance123-a11y/brush
 //! Camera pose refinement.
 //!
 //! Moving a camera looks the same as moving every splat the opposite way, so
