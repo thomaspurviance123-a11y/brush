@@ -86,9 +86,10 @@ fn is_select(op: &OperationIr) -> bool {
     matches!(op, OperationIr::BaseFloat(BaseOperationIr::Select(_)))
 }
 
-/// `transforms`, `sh_coeffs`, `raw_opacities`, the refine-weight holder, and
-/// the SH second moment, which is reduced compact and gathered the same way.
-const GRADIENT_EXPANSIONS: usize = 5;
+/// `transforms`, `raw_opacities` and the refine-weight holder. The SH
+/// coefficients and their second moment are not expanded: the in-place SH
+/// step reads the compact gradient rows itself.
+const GRADIENT_EXPANSIONS: usize = 3;
 
 #[tokio::test]
 async fn gradient_expansions_are_fused() {
