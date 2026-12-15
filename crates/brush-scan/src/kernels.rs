@@ -1,3 +1,4 @@
+// Modified by ViewerStudio (2026). Changes: see the git history at https://github.com/thomaspurviance123-a11y/brush
 use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::frontend::CompilationArg;
@@ -19,15 +20,55 @@ pub const BLOCK_SIZE_USIZE: usize = BLOCK_SIZE as usize;
 /// need this raised.
 pub const MAX_PLANES: usize = 32;
 
+/// `log2(WG)`: the steps of the shared-memory scan.
+const WG_LOG2: u32 = WG.trailing_zeros();
+
 /// Exclusive prefix sum of `value` over the whole cube. Returns the exclusive
-/// prefix for this thread and the cube total (uniform across the cube).
+/// prefix for this thread and the cube total (uniform across the cube). The
+/// cube must be [`WG`] units wide.
 ///
-/// Plane-scan first, then one plane scans the per-plane totals, with a serial
-/// fallback when there are more planes than one plane has lanes. Uses shared
-/// memory internally, so a caller running this in a loop must `sync_cube()`
-/// between calls to keep one call's reads ahead of the next call's writes.
+/// With `planes` (the device runs plane operations) it scans with plane
+/// operations, otherwise in shared memory, for WebGPU implementations without
+/// subgroups, such as Firefox. Uses shared memory either way, so a caller
+/// running this in a loop must `sync_cube()` between calls to keep one call's
+/// reads ahead of the next call's writes.
 #[cube]
-pub fn cube_exclusive_sum(value: u32) -> (u32, u32) {
+pub fn cube_exclusive_sum(value: u32, #[comptime] planes: bool) -> (u32, u32) {
+    if planes {
+        cube_exclusive_sum_planes(value)
+    } else {
+        cube_exclusive_sum_shared(value)
+    }
+}
+
+/// [`cube_exclusive_sum`] without plane operations: a Hillis-Steele scan over
+/// one shared-memory slot per unit, `log2(WG)` steps.
+#[cube]
+fn cube_exclusive_sum_shared(value: u32) -> (u32, u32) {
+    let mut sums = Shared::new_slice(WG as usize);
+    sums[UNIT_POS as usize] = value;
+    sync_cube();
+
+    #[unroll]
+    for step in 0..WG_LOG2 {
+        let offset = 1u32 << step;
+        let mut add = 0u32;
+        if UNIT_POS >= offset {
+            add = sums[(UNIT_POS - offset) as usize];
+        }
+        sync_cube();
+        sums[UNIT_POS as usize] += add;
+        sync_cube();
+    }
+
+    (sums[UNIT_POS as usize] - value, sums[(WG - 1u32) as usize])
+}
+
+/// [`cube_exclusive_sum`] with plane operations: plane-scan first, then one
+/// plane scans the per-plane totals, with a serial fallback when there are
+/// more planes than one plane has lanes.
+#[cube]
+fn cube_exclusive_sum_planes(value: u32) -> (u32, u32) {
     let mut partials = Shared::new_slice(MAX_PLANES);
     let mut total_shared = Shared::new_slice(1usize);
 
@@ -72,8 +113,8 @@ pub fn cube_exclusive_sum(value: u32) -> (u32, u32) {
 
 /// Sum of `value` over the whole cube, returned to every thread.
 #[cube]
-pub fn cube_sum(value: u32) -> u32 {
-    let (_, total) = cube_exclusive_sum(value);
+pub fn cube_sum(value: u32, #[comptime] planes: bool) -> u32 {
+    let (_, total) = cube_exclusive_sum(value, planes);
     total
 }
 
@@ -89,12 +130,17 @@ pub fn lds_index(lin: u32) -> u32 {
 /// Scan the [`BLOCK_SIZE`] values this cube holds in `lds` (laid out by
 /// [`lds_index()`], so thread `UNIT_POS` owns `lds[j * WG + UNIT_POS]`), add
 /// `base` to every result, and return the cube's total. `inclusive` picks
-/// whether an element counts itself.
+/// whether an element counts itself; `planes` as in [`cube_exclusive_sum`].
 ///
 /// The caller syncs: once after filling `lds`, and again before reading the
 /// scanned values back out.
 #[cube]
-pub fn block_scan(lds: &mut Shared<[u32]>, base: u32, #[comptime] inclusive: bool) -> u32 {
+pub fn block_scan(
+    lds: &mut Shared<[u32]>,
+    base: u32,
+    #[comptime] inclusive: bool,
+    #[comptime] planes: bool,
+) -> u32 {
     let mut thread_sum = 0u32;
     for j in 0u32..ELEMENTS_PER_THREAD {
         let idx = (j * WG + UNIT_POS) as usize;
@@ -108,7 +154,7 @@ pub fn block_scan(lds: &mut Shared<[u32]>, base: u32, #[comptime] inclusive: boo
         }
     }
 
-    let (exclusive, total) = cube_exclusive_sum(thread_sum);
+    let (exclusive, total) = cube_exclusive_sum(thread_sum, planes);
 
     let offset = base + exclusive;
     for j in 0u32..ELEMENTS_PER_THREAD {
@@ -124,6 +170,7 @@ pub fn scan_blocks_kernel(
     input: &Tensor<u32>,
     output: &mut Tensor<u32>,
     block_sums: &mut Tensor<u32>,
+    #[comptime] planes: bool,
 ) {
     let n = input.len() as u32;
     let block = CUBE_POS as u32;
@@ -141,7 +188,7 @@ pub fn scan_blocks_kernel(
     }
     sync_cube();
 
-    let total = block_scan(&mut lds, 0u32, true);
+    let total = block_scan(&mut lds, 0u32, true, planes);
     sync_cube();
 
     for i in 0u32..ELEMENTS_PER_THREAD {

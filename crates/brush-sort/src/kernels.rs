@@ -1,3 +1,4 @@
+// Modified by ViewerStudio (2026). Changes: see the git history at https://github.com/thomaspurviance123-a11y/brush
 use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::frontend::CompilationArg;
@@ -16,6 +17,18 @@ pub const BIN_COUNT_USIZE: usize = BIN_COUNT as usize;
 #[allow(clippy::manual_div_ceil)]
 fn div_ceil(a: u32, b: u32) -> u32 {
     (a + b - 1u32) / b
+}
+
+/// Inclusive scan of the [`BIN_COUNT`] bin counts by the cube's first unit.
+#[cube]
+fn scan_bins_serial(histogram: &Shared<[Atomic<u32>]>, scanned: &mut Shared<[u32]>) {
+    if UNIT_POS == 0u32 {
+        let mut acc = 0u32;
+        for b in 0u32..BIN_COUNT {
+            acc += Atomic::load(&histogram[b as usize]);
+            scanned[b as usize] = acc;
+        }
+    }
 }
 
 #[cube(launch)]
@@ -62,6 +75,7 @@ pub fn sort_reduce_kernel(
     num_keys_arr: &Tensor<u32>,
     counts: &Tensor<u32>,
     reduced: &mut Tensor<u32>,
+    #[comptime] planes: bool,
 ) {
     let num_keys = num_keys_arr[0];
     let num_wgs = div_ceil(num_keys, BLOCK_SIZE);
@@ -86,14 +100,18 @@ pub fn sort_reduce_kernel(
         }
     }
 
-    let total = cube_sum(sum);
+    let total = cube_sum(sum, planes);
     if UNIT_POS == 0u32 {
         reduced[group_id as usize] = total;
     }
 }
 
 #[cube(launch)]
-pub fn sort_scan_kernel(num_keys_arr: &Tensor<u32>, reduced: &mut Tensor<u32>) {
+pub fn sort_scan_kernel(
+    num_keys_arr: &Tensor<u32>,
+    reduced: &mut Tensor<u32>,
+    #[comptime] planes: bool,
+) {
     let num_keys = num_keys_arr[0];
     let num_wgs = div_ceil(num_keys, BLOCK_SIZE);
     let num_reduce_wgs = BIN_COUNT * div_ceil(num_wgs, BLOCK_SIZE);
@@ -114,7 +132,7 @@ pub fn sort_scan_kernel(num_keys_arr: &Tensor<u32>, reduced: &mut Tensor<u32>) {
         }
         sync_cube();
 
-        let chunk_total = block_scan(&mut lds, carry, false);
+        let chunk_total = block_scan(&mut lds, carry, false, planes);
         sync_cube();
 
         for i in 0u32..ELEMENTS_PER_THREAD {
@@ -137,6 +155,7 @@ pub fn sort_scan_add_kernel(
     num_keys_arr: &Tensor<u32>,
     reduced: &Tensor<u32>,
     counts: &mut Tensor<u32>,
+    #[comptime] planes: bool,
 ) {
     let num_keys = num_keys_arr[0];
     let num_wgs = div_ceil(num_keys, BLOCK_SIZE);
@@ -167,7 +186,7 @@ pub fn sort_scan_add_kernel(
     }
     sync_cube();
 
-    block_scan(&mut lds, reduced[group_id as usize], false);
+    block_scan(&mut lds, reduced[group_id as usize], false, planes);
     sync_cube();
 
     for i in 0u32..ELEMENTS_PER_THREAD {
@@ -188,6 +207,7 @@ pub fn sort_scatter_kernel(
     out: &mut Tensor<u32>,
     out_values: &mut Tensor<u32>,
     shift: u32,
+    #[comptime] planes: bool,
 ) {
     let num_keys = num_keys_arr[0];
     let num_wgs = div_ceil(num_keys, BLOCK_SIZE);
@@ -196,8 +216,6 @@ pub fn sort_scatter_kernel(
     if group_id >= num_wgs {
         terminate!();
     }
-
-    let subgroup_id = UNIT_POS / PLANE_DIM;
 
     let mut lds_keys = Shared::new_slice(WG_USIZE);
     let mut lds_values = Shared::new_slice(WG_USIZE);
@@ -232,7 +250,7 @@ pub fn sort_scatter_kernel(
             let packed_input = 1u32 << (bit_key * 8u32);
 
             // The packed per-bit-pair counters scan as plain u32 adds.
-            let (exclusive_at_thread, total) = cube_exclusive_sum(packed_input);
+            let (exclusive_at_thread, total) = cube_exclusive_sum(packed_input, planes);
             let bin_offsets = (total << 8u32) + (total << 16u32) + (total << 24u32);
             let local_sum = bin_offsets + exclusive_at_thread;
             let key_offset = (local_sum >> (bit_key * 8u32)) & 0xffu32;
@@ -250,22 +268,26 @@ pub fn sort_scatter_kernel(
         Atomic::fetch_add(&local_histogram[key_index as usize], 1u32);
         sync_cube();
 
-        if PLANE_DIM >= BIN_COUNT {
-            let v = select(
-                UNIT_POS_PLANE < BIN_COUNT,
-                Atomic::load(&local_histogram[UNIT_POS_PLANE as usize]),
-                0u32,
-            );
-            let inclusive = plane_inclusive_sum(v);
-            if subgroup_id == 0u32 && UNIT_POS_PLANE < BIN_COUNT {
-                lds_scratch[UNIT_POS_PLANE as usize] = inclusive;
+        // Inclusive scan of the bin counts: by the first plane when it covers
+        // every bin, otherwise by one unit. Without plane operations nothing
+        // here may read the plane size, or the shader still needs subgroups.
+        if planes {
+            if PLANE_DIM >= BIN_COUNT {
+                let subgroup_id = UNIT_POS / PLANE_DIM;
+                let v = select(
+                    UNIT_POS_PLANE < BIN_COUNT,
+                    Atomic::load(&local_histogram[UNIT_POS_PLANE as usize]),
+                    0u32,
+                );
+                let inclusive = plane_inclusive_sum(v);
+                if subgroup_id == 0u32 && UNIT_POS_PLANE < BIN_COUNT {
+                    lds_scratch[UNIT_POS_PLANE as usize] = inclusive;
+                }
+            } else {
+                scan_bins_serial(&local_histogram, &mut lds_scratch);
             }
-        } else if UNIT_POS == 0u32 {
-            let mut acc = 0u32;
-            for b in 0u32..BIN_COUNT {
-                acc += Atomic::load(&local_histogram[b as usize]);
-                lds_scratch[b as usize] = acc;
-            }
+        } else {
+            scan_bins_serial(&local_histogram, &mut lds_scratch);
         }
         sync_cube();
         let global_offset = bin_offset_cache[key_index as usize];

@@ -1,3 +1,4 @@
+// Modified by ViewerStudio (2026). Changes: see the git history at https://github.com/thomaspurviance123-a11y/brush
 //! GPU scans shared across brush: a cube-wide block scan for kernels that
 //! need a prefix sum in shared memory (the radix sort), and a device-wide
 //! inclusive prefix sum built on it.
@@ -12,8 +13,21 @@ use brush_cube::create_tensor;
 use burn::backend::TensorMetadata;
 use burn::cubecl::CubeDim;
 use burn::cubecl::calculate_cube_count_elemwise;
+use burn::cubecl::features::Plane;
 use burn_wgpu::CubeTensor;
 use kernels::BLOCK_SIZE_USIZE;
+
+/// Whether the device of `tensor` runs plane (subgroup) operations, the
+/// `planes` argument of the scans here. WebGPU in Firefox, for one, has no
+/// subgroups.
+pub fn supports_planes(tensor: &CubeTensor) -> bool {
+    tensor
+        .client
+        .properties()
+        .features
+        .plane
+        .contains(Plane::Ops)
+}
 
 /// Inclusive prefix sum over a contiguous 1D `u32` tensor.
 ///
@@ -33,6 +47,7 @@ pub fn prefix_sum(input: CubeTensor) -> CubeTensor {
     let device = input.device.clone();
     let dtype = input.dtype;
     let cube_dim = CubeDim::new_1d(WG);
+    let planes = supports_planes(&input);
 
     // Level 0 scans the input; each further level scans the previous level's
     // block sums. `scanned[l]` is the inclusive scan at level `l`.
@@ -54,6 +69,7 @@ pub fn prefix_sum(input: CubeTensor) -> CubeTensor {
             level_input.into_tensor_arg(),
             out.clone().into_tensor_arg(),
             sums.clone().into_tensor_arg(),
+            planes,
         );
         scanned.push(out);
         if blocks == 1 {

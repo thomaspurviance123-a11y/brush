@@ -1,3 +1,4 @@
+// Modified by ViewerStudio (2026). Changes: see the git history at https://github.com/thomaspurviance123-a11y/brush
 mod kernels;
 
 use brush_cube::CubeCount;
@@ -45,6 +46,7 @@ pub fn radix_argsort(
     let num_reduce_wgs_count = num_wgs_count.div_ceil(BLOCK_SIZE) * BIN_COUNT;
 
     let cube_dim = CubeDim::new_1d(WG);
+    let planes = brush_scan::supports_planes(&input_keys);
 
     let num_keys_buf = create_tensor_from_slice(&[max_n as i32], &device, DType::I32);
     let num_wgs =
@@ -87,6 +89,7 @@ pub fn radix_argsort(
                 num_keys_buf.clone().into_tensor_arg(),
                 count_buf.clone().into_tensor_arg(),
                 reduced_buf.clone().into_tensor_arg(),
+                planes,
             );
             kernels::sort_scan_kernel::launch(
                 &client,
@@ -94,6 +97,7 @@ pub fn radix_argsort(
                 cube_dim,
                 num_keys_buf.clone().into_tensor_arg(),
                 reduced_buf.clone().into_tensor_arg(),
+                planes,
             );
 
             kernels::sort_scan_add_kernel::launch(
@@ -103,6 +107,7 @@ pub fn radix_argsort(
                 num_keys_buf.clone().into_tensor_arg(),
                 reduced_buf.into_tensor_arg(),
                 count_buf.clone().into_tensor_arg(),
+                planes,
             );
         }
 
@@ -120,6 +125,7 @@ pub fn radix_argsort(
             output_keys.clone().into_tensor_arg(),
             output_values.clone().into_tensor_arg(),
             pass * 4,
+            planes,
         );
 
         cur_keys = output_keys;
