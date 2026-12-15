@@ -157,12 +157,58 @@ fn kb4_dd_dtheta(theta: f64, p: &KannalaBrandt4Params) -> f64 {
 // around 65° and goes negative past 80°). Past the fold, points project
 // mirrored back into the image with garbage radii, so the renderer must not
 // let them through the angular cull. Returns π for models without a fold.
+//
+// The radial-tangential model folds too: a barrel fit (k2 < 0) peaks in
+// r · radial(r) a little past the image corner. A tall viewport showing a
+// dataset view of such a lens reaches past that peak, and the splats beside
+// the camera then streak in toward the image center. It is also a perspective
+// model, so it never sees past 90°.
 pub fn max_render_theta(model: &CameraModel) -> f64 {
     match model {
-        Pinhole | RadialTangential8(_) => PI,
+        Pinhole => PI,
+        RadialTangential8(p) => rt8_fold_theta(p),
         KannalaBrandt4(p) => kb4_fold_theta(p),
         ThinPrismFisheye(p) => kb4_fold_theta(&p.kb4),
     }
+}
+
+// Polar angle where r · radial(r) stops rising, capped short of 90°.
+// Coarse scan for the first step that does not rise, then bisection on it.
+fn rt8_fold_theta(p: &RadialTangential8Params) -> f64 {
+    const R_MAX: f64 = 64.0;
+    const STEPS: usize = 4096;
+    let cap = 0.5 * PI - 1e-3;
+    let distort = |r: f64| r * rt8_radial(r, p);
+    let step = R_MAX / STEPS as f64;
+
+    let mut lo = 0.0;
+    let mut hi = None;
+    for i in 1..=STEPS {
+        let r = i as f64 * step;
+        if !(distort(r) > distort(lo)) {
+            hi = Some(r);
+            break;
+        }
+        lo = r;
+    }
+    let Some(mut hi) = hi else {
+        return cap;
+    };
+    // `lo` rises from the step before it; the peak lies in [lo - step, hi].
+    lo = (lo - step).max(0.0);
+    let slope = |r: f64| distort(r + 1e-9 * (1.0 + r)) - distort(r);
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        if slope(mid) > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        if hi - lo < 1e-12 {
+            break;
+        }
+    }
+    (0.5 * (lo + hi)).atan().min(cap)
 }
 
 // First θ ∈ (0, π] where d'(θ) reaches zero, or π if d stays increasing.
@@ -554,6 +600,34 @@ mod tests {
                 f32::MAX
             );
         }
+    }
+
+    #[test]
+    fn rt8_render_theta_stops_at_the_fold() {
+        // A COLMAP RADIAL fit of a drone's wide lens: r·radial(r) peaks near
+        // r = 3.7, about 75° off axis.
+        let p = RadialTangential8Params {
+            k1: 0.00262,
+            k2: -0.00118,
+            ..Default::default()
+        };
+        let theta = max_render_theta(&RadialTangential8(p));
+        let r = theta.tan();
+        let slope = |r: f64| (r + 1e-6) * rt8_radial(r + 1e-6, &p) - r * rt8_radial(r, &p);
+        assert!(slope(r - 1e-3) > 0.0 && slope(r + 1e-3) < 0.0, "fold at r = {r}");
+        assert!((theta.to_degrees() - 74.8).abs() < 0.5, "theta = {}°", theta.to_degrees());
+
+        // The strong barrel above folds well inside the image.
+        let strong = RadialTangential8Params {
+            k1: -0.5,
+            ..Default::default()
+        };
+        let r = max_render_theta(&RadialTangential8(strong)).tan();
+        assert!((r - (1.0f64 / 1.5).sqrt()).abs() < 1e-6, "fold at r = {r}");
+
+        // No distortion never folds, but the perspective model stops short of 90°.
+        let theta = max_render_theta(&RadialTangential8(RadialTangential8Params::default()));
+        assert!(theta < 0.5 * PI && theta > 0.5 * PI - 0.01);
     }
 
     #[test]
