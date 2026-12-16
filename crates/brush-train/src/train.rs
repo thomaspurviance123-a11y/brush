@@ -4,6 +4,7 @@ use std::f32::consts::FRAC_1_SQRT_2;
 use crate::{
     adam_scaled::{AdamScaled, AdamState, MomentumState},
     config::TrainConfig,
+    exposure::{EXPOSURE_START_STEP, ExposureRefiner},
     msg::{RefineStats, TrainStepStats},
     multinomial::multinomial_sample,
     pose::{POSE_START_STEP, PoseRefiner, pixel_steps, pose_gradient},
@@ -97,6 +98,8 @@ pub struct SplatTrainer {
     gt_resident: Option<std::sync::Arc<GpuResident>>,
     /// Corrects the training cameras, if `config.lr_pose > 0`.
     poses: Option<PoseRefiner>,
+    /// Exposure per view, if `config.lr_exposure > 0`.
+    exposure: Option<ExposureRefiner>,
     #[cfg(not(target_family = "wasm"))]
     lpips: Option<lpips::LpipsModel>,
 }
@@ -194,6 +197,8 @@ impl SplatTrainer {
 
         let poses = (config.lr_pose > 0.0)
             .then(|| PoseRefiner::new(config.lr_pose, config.total_train_iters));
+        let exposure = (config.lr_exposure > 0.0)
+            .then(|| ExposureRefiner::new(config.lr_exposure, config.total_train_iters));
 
         Self {
             config,
@@ -213,6 +218,7 @@ impl SplatTrainer {
             gt_cache_budget: 0,
             gt_resident: None,
             poses,
+            exposure,
             #[cfg(not(target_family = "wasm"))]
             lpips,
         }
@@ -326,6 +332,13 @@ impl SplatTrainer {
         let lr_scaling =
             self.lr_scaling_fixed.clone() + self.lr_mean_columns.clone() * lr_mean as f32;
 
+        let exposure_params = match (self.exposure.as_mut(), batch.view_index) {
+            (Some(exposure), Some(view)) if self.step_count > EXPOSURE_START_STEP => {
+                Some((view, exposure.params(view, &device).await))
+            }
+            _ => None,
+        };
+
         let (
             mut grads,
             visible,
@@ -349,7 +362,10 @@ impl SplatTrainer {
             .instrument(trace_span!("Forward"))
             .await;
 
-            let pred_image = diff_out.img;
+            let pred_image = match &exposure_params {
+                Some((_, params)) => ExposureRefiner::apply(diff_out.img, params.clone()),
+                None => diff_out.img,
+            };
             let refine_weight_holder = diff_out.refine_weight_holder;
             let visible = diff_out.visible;
             let max_radius = diff_out.max_radius;
@@ -423,6 +439,17 @@ impl SplatTrainer {
                 diff_out.compact_from_global,
             )
         };
+
+        if let (Some(exposure), Some((view, params))) = (self.exposure.as_mut(), &exposure_params)
+            && let Some(grad) = params.grad(&grads)
+        {
+            exposure.push(*view, grad, self.step_count);
+            if self.step_count.is_multiple_of(1000)
+                && let Some((median, max)) = exposure.summary()
+            {
+                log::info!("exposure: median {median:.2} stops, max {max:.2} stops");
+            }
+        }
 
         if self.step_count > POSE_START_STEP
             && let (Some(poses), Some(view)) = (self.poses.as_mut(), batch.view_index)

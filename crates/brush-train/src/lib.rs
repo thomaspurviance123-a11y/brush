@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod eval;
+pub mod exposure;
 pub mod lod;
 pub mod msg;
 pub mod pose;
