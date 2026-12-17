@@ -10,11 +10,7 @@
 //! look, the differences between photos go into the grids. A smoothness term
 //! keeps the grids from taking over detail. Used in training only.
 
-use burn::tensor::{
-    Int, Tensor,
-    module::{CoordinateTransformMode, InterpolateMode, InterpolateOptions, interpolate},
-    s,
-};
+use burn::tensor::{Tensor, s};
 use hashbrown::HashMap;
 
 const GX: usize = 16;
@@ -89,83 +85,65 @@ impl BilateralGrids {
     /// `rgba` `[H, W, 4]` passed through `grid`, looked up by pixel position
     /// and the brightness of the rendered pixel. The lookup runs on an image
     /// `LOW` times smaller; the change it makes is scaled up to full size.
+    ///
+    /// Every resampling is a matrix product: a gather with a scatter-add
+    /// backward needs float atomics, which WebGPU doesn't have.
     pub fn apply(rgba: Tensor<3>, grid: &Tensor<2>) -> Tensor<3> {
         let [h, w, _] = rgba.dims();
         let (lh, lw) = (h.div_ceil(LOW).max(2), w.div_ceil(LOW).max(2));
         let p = lh * lw;
         let rgb = rgba.clone().slice(s![.., .., 0..3]);
         let alpha = rgba.slice(s![.., .., 3..4]);
-
-        let bilinear = |size: [usize; 2]| {
-            InterpolateOptions::new(InterpolateMode::Bilinear {
-                coordinate_transform: CoordinateTransformMode::HalfPixel,
-            })
-            .with_output_size(size)
+        let device = rgb.clone().inner().device();
+        // `[rows, cols]` matrix, repeated `n` times along a new first axis.
+        let batch = |m: Vec<f32>, rows: usize, cols: usize, n: usize| {
+            Tensor::<3>::from_inner(
+                Tensor::<2>::from_data(burn::tensor::TensorData::new(m, [rows, cols]), &device)
+                    .unsqueeze_dim::<3>(0)
+                    .repeat_dim(0, n),
+            )
         };
-        // The small image `[p, 3]`, with gradient.
-        let small = interpolate(
-            rgb.clone().permute([2, 0, 1]).unsqueeze_dim(0),
-            bilinear([lh, lw]),
-        )
-        .reshape([3, p])
-        .transpose();
 
-        // Lookup positions and weights carry no gradient.
+        // The small image `[3, lh, lw]` (box filter), with gradient.
+        let small = down(rgb.clone().permute([2, 0, 1]), lh, lw);
+
+        // Weight of each brightness level per pixel, `[GZ, 1, p]`, no gradient.
         let small_inner = small.clone().inner();
-        let device = small_inner.device();
-        let lum = (small_inner * Tensor::<2>::from_floats([[0.299, 0.587, 0.114]], &device))
-            .sum_dim(1)
-            .reshape([p]);
+        let lum = (small_inner
+            * Tensor::<3>::from_floats([[[0.299]], [[0.587]], [[0.114]]], &device))
+        .sum_dim(0)
+        .reshape([p]);
         let lum = lum.clone().mask_fill(lum.is_nan(), 0.0).clamp(0.0, 1.0) * (GZ - 1) as f32;
-        let axis = |n: usize, cells: usize| {
-            Tensor::<1, Int>::arange(0..n as i64, &device)
-                .float()
-                .add_scalar(0.5)
-                .mul_scalar((cells - 1) as f32 / n as f32)
-        };
-        let x = axis(lw, GX).reshape([1, lw]).expand([lh, lw]).reshape([p]);
-        let y = axis(lh, GY).reshape([lh, 1]).expand([lh, lw]).reshape([p]);
-        let split = |v: Tensor<1>, cells: usize| {
-            let i0 = v.clone().floor().clamp(0.0, (cells - 2) as f32);
-            let frac = (v - i0.clone()).clamp(0.0, 1.0);
-            (i0.int().clamp(0, cells as i64 - 2), frac)
-        };
-        let (ix, fx) = split(x, GX);
-        let (iy, fy) = split(y, GY);
-        let (iz, fz) = split(lum, GZ);
+        let levels = (0..GZ)
+            .map(|k| {
+                (lum.clone().sub_scalar(k as f32).abs().neg().add_scalar(1.0))
+                    .clamp_min(0.0)
+                    .reshape([1, 1, p])
+            })
+            .collect();
+        let levels = Tensor::<3>::from_inner(Tensor::cat(levels, 0));
 
-        let mut coef: Option<Tensor<2>> = None;
-        for dz in 0..2 {
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let idx = (iz.clone().add_scalar(dz as i64)).mul_scalar((GY * GX) as i64)
-                        + (iy.clone().add_scalar(dy as i64)).mul_scalar(GX as i64)
-                        + ix.clone().add_scalar(dx as i64);
-                    let pick = |f: &Tensor<1>, d: usize| {
-                        if d == 1 {
-                            f.clone()
-                        } else {
-                            f.clone().neg().add_scalar(1.0)
-                        }
-                    };
-                    let weight = pick(&fx, dx) * pick(&fy, dy) * pick(&fz, dz);
-                    let term = grid.clone().select(0, idx)
-                        * Tensor::<2>::from_inner(weight.reshape([p, 1]));
-                    coef = Some(match coef {
-                        Some(c) => c + term,
-                        None => term,
-                    });
-                }
-            }
-        }
+        // Each level of the grid scaled up to the small image: `[GZ, 12, p]`.
+        let planes = grid
+            .clone()
+            .reshape([GZ, GY, GX, 12])
+            .permute([0, 3, 1, 2])
+            .reshape([GZ * 12, GY, GX]);
+        let along_x = tent_rows(lw, GX, |i| (i as f32 + 0.5) * (GX - 1) as f32 / lw as f32);
+        let along_y = tent_rows(lh, GY, |i| (i as f32 + 0.5) * (GY - 1) as f32 / lh as f32);
+        let planes = batch(along_y, lh, GY, GZ * 12)
+            .matmul(planes.matmul(batch(transpose(&along_x, lw, GX), GX, lw, GZ * 12)))
+            .reshape([GZ, 12, p]);
+        let coef = (planes * levels).sum_dim(0).reshape([3, 4, p]);
+
         // Correct the small image, then add the change, scaled up, to the full
         // one: only a small image's worth of memory for the transforms.
-        let coef = coef.expect("8 corners").reshape([p, 3, 4]);
-        let ones = Tensor::<2>::from_inner(Tensor::ones([p, 1], &device));
-        let small1 = Tensor::cat(vec![small.clone(), ones], 1).reshape([p, 1, 4]);
-        let change = (coef * small1).sum_dim(2).reshape([p, 3]) - small;
-        let change = interpolate(change.transpose().reshape([1, 3, lh, lw]), bilinear([h, w]))
-            .reshape([3, h, w])
+        let small = small.reshape([3, p]);
+        let ones = Tensor::<2>::from_inner(Tensor::ones([1, p], &device));
+        let small1 = Tensor::cat(vec![small.clone(), ones], 0).reshape([1, 4, p]);
+        let change = ((coef * small1).sum_dim(1).reshape([3, p]) - small).reshape([3, lh, lw]);
+        let change = up(up(change, 1), 2)
+            .slice(s![.., 0..h, 0..w])
             .permute([1, 2, 0]);
         Tensor::cat(vec![rgb + change, alpha], 2)
     }
@@ -219,4 +197,71 @@ impl BilateralGrids {
             }
         }
     }
+}
+
+/// `[C, H, W]` averaged over `LOW` x `LOW` blocks to `[C, lh, lw]`; the
+/// last row and column repeat where `H` or `W` don't divide evenly.
+fn down(x: Tensor<3>, lh: usize, lw: usize) -> Tensor<3> {
+    let [c, h, w] = x.dims();
+    let x = pad_end(x, 1, lh * LOW - h);
+    let x = pad_end(x, 2, lw * LOW - w);
+    x.reshape([c, lh, LOW, lw, LOW])
+        .mean_dim(4)
+        .mean_dim(2)
+        .reshape([c, lh, lw])
+}
+
+fn pad_end(x: Tensor<3>, axis: usize, n: usize) -> Tensor<3> {
+    if n == 0 {
+        return x;
+    }
+    let len = x.dims()[axis];
+    let last = x.clone().narrow(axis, len - 1, 1).repeat_dim(axis, n);
+    Tensor::cat(vec![x, last], axis)
+}
+
+/// `x` scaled up `LOW` (4) times along `axis` with linear interpolation at
+/// pixel centers, the edge samples repeated outward. Slices only, no gather.
+fn up(x: Tensor<3>, axis: usize) -> Tensor<3> {
+    const _: () = assert!(LOW == 4, "the phase weights below are for 4x");
+    let n = x.dims()[axis];
+    let first = x.clone().narrow(axis, 0, 1);
+    let last = x.clone().narrow(axis, n - 1, 1);
+    let prev = Tensor::cat(vec![first, x.clone().narrow(axis, 0, n - 1)], axis);
+    let next = Tensor::cat(vec![x.clone().narrow(axis, 1, n - 1), last], axis);
+    let phases = vec![
+        prev.clone() * 0.375 + x.clone() * 0.625,
+        prev * 0.125 + x.clone() * 0.875,
+        x.clone() * 0.875 + next.clone() * 0.125,
+        x * 0.625 + next * 0.375,
+    ];
+    let mut dims = phases[0].dims();
+    let stacked: Tensor<4> = Tensor::stack(phases, axis + 1);
+    dims[axis] *= 4;
+    stacked.reshape(dims)
+}
+
+/// `[rows, cols]` matrix of linear interpolation weights; row `r` samples at `pos(r)`.
+fn tent_rows(rows: usize, cols: usize, pos: impl Fn(usize) -> f32) -> Vec<f32> {
+    let mut m = vec![0.0; rows * cols];
+    for r in 0..rows {
+        let x = pos(r).clamp(0.0, (cols - 1) as f32);
+        let i = (x.floor() as usize).min(cols - 1);
+        let f = x - i as f32;
+        m[r * cols + i] += 1.0 - f;
+        if i + 1 < cols {
+            m[r * cols + i + 1] += f;
+        }
+    }
+    m
+}
+
+fn transpose(m: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut t = vec![0.0; rows * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            t[c * rows + r] = m[r * cols + c];
+        }
+    }
+    t
 }
