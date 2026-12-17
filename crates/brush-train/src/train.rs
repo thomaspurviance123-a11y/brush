@@ -3,8 +3,8 @@ use std::f32::consts::FRAC_1_SQRT_2;
 
 use crate::{
     adam_scaled::{AdamScaled, AdamState, MomentumState},
+    bilagrid::{BilateralGrids, GRID_START_STEP, TV_WEIGHT},
     config::TrainConfig,
-    exposure::{EXPOSURE_START_STEP, ExposureRefiner},
     msg::{RefineStats, TrainStepStats},
     multinomial::multinomial_sample,
     pose::{POSE_START_STEP, PoseRefiner, pixel_steps, pose_gradient},
@@ -98,8 +98,8 @@ pub struct SplatTrainer {
     gt_resident: Option<std::sync::Arc<GpuResident>>,
     /// Corrects the training cameras, if `config.lr_pose > 0`.
     poses: Option<PoseRefiner>,
-    /// Exposure per view, if `config.lr_exposure > 0`.
-    exposure: Option<ExposureRefiner>,
+    /// Bilateral grid per view, if `config.lr_bilagrid > 0`.
+    bilagrid: Option<BilateralGrids>,
     #[cfg(not(target_family = "wasm"))]
     lpips: Option<lpips::LpipsModel>,
 }
@@ -197,8 +197,8 @@ impl SplatTrainer {
 
         let poses = (config.lr_pose > 0.0)
             .then(|| PoseRefiner::new(config.lr_pose, config.total_train_iters));
-        let exposure = (config.lr_exposure > 0.0)
-            .then(|| ExposureRefiner::new(config.lr_exposure, config.total_train_iters));
+        let bilagrid = (config.lr_bilagrid > 0.0)
+            .then(|| BilateralGrids::new(config.lr_bilagrid, config.total_train_iters));
 
         Self {
             config,
@@ -218,7 +218,7 @@ impl SplatTrainer {
             gt_cache_budget: 0,
             gt_resident: None,
             poses,
-            exposure,
+            bilagrid,
             #[cfg(not(target_family = "wasm"))]
             lpips,
         }
@@ -332,9 +332,9 @@ impl SplatTrainer {
         let lr_scaling =
             self.lr_scaling_fixed.clone() + self.lr_mean_columns.clone() * lr_mean as f32;
 
-        let exposure_params = match (self.exposure.as_mut(), batch.view_index) {
-            (Some(exposure), Some(view)) if self.step_count > EXPOSURE_START_STEP => {
-                Some((view, exposure.params(view, &device).await))
+        let grid_params = match (self.bilagrid.as_mut(), batch.view_index) {
+            (Some(grids), Some(view)) if self.step_count > GRID_START_STEP => {
+                Some((view, grids.params(view, &device.clone().inner()).await))
             }
             _ => None,
         };
@@ -362,8 +362,8 @@ impl SplatTrainer {
             .instrument(trace_span!("Forward"))
             .await;
 
-            let pred_image = match &exposure_params {
-                Some((_, params)) => ExposureRefiner::apply(diff_out.img, params.clone()),
+            let pred_image = match &grid_params {
+                Some((_, grid)) => BilateralGrids::apply(diff_out.img, grid),
                 None => diff_out.img,
             };
             let refine_weight_holder = diff_out.refine_weight_holder;
@@ -404,6 +404,9 @@ impl SplatTrainer {
             // compiled out on wasm — so `mut` is unused there.
             #[cfg_attr(target_family = "wasm", allow(unused_mut))]
             let mut loss = image_loss(pred_image.clone(), gt_packed.clone(), cfg);
+            if let Some((_, grid)) = &grid_params {
+                loss = loss + BilateralGrids::total_variation(grid.clone()) * TV_WEIGHT;
+            }
 
             // LPIPS still needs an f32 RGB tensor for VGG. Materialising it
             // here costs ~99 MB at 4K, only when LPIPS is enabled.
@@ -440,15 +443,10 @@ impl SplatTrainer {
             )
         };
 
-        if let (Some(exposure), Some((view, params))) = (self.exposure.as_mut(), &exposure_params)
-            && let Some(grad) = params.grad(&grads)
+        if let (Some(grids), Some((view, grid))) = (self.bilagrid.as_mut(), &grid_params)
+            && let Some(grad) = grid.grad(&grads)
         {
-            exposure.push(*view, grad, self.step_count);
-            if self.step_count.is_multiple_of(1000)
-                && let Some((median, max)) = exposure.summary()
-            {
-                log::info!("exposure: median {median:.2} stops, max {max:.2} stops");
-            }
+            grids.push(*view, grad, self.step_count);
         }
 
         if self.step_count > POSE_START_STEP

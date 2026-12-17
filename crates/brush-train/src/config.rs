@@ -50,10 +50,10 @@ pub struct TrainConfig {
     #[arg(long, help_heading = "Training options", default_value = "0.0")]
     pub lr_pose: f32,
 
-    /// Learn the exposure and white balance of every photo (cameras that change
-    /// them while filming). The value is the learning rate (0.01 is a good start). 0 disables.
+    /// Learn a bilateral grid of color corrections per photo (exposure that changes
+    /// across the image, e.g. bright windows). The value is the learning rate (0.002 is a good start). 0 disables.
     #[arg(long, help_heading = "Training options", default_value = "0.0")]
-    pub lr_exposure: f32,
+    pub lr_bilagrid: f32,
 
     /// Max nr. of splats. This is only an upper bound, the actual final number of splats is NOT determined by this.
     #[arg(long, help_heading = "Refine options", default_value = "10000000")]

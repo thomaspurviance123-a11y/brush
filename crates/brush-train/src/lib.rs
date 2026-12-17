@@ -1,9 +1,9 @@
 // Modified by ViewerStudio (2026). Changes: see the git history at https://github.com/thomaspurviance123-a11y/brush
 #![recursion_limit = "256"]
 
+pub mod bilagrid;
 pub mod config;
 pub mod eval;
-pub mod exposure;
 pub mod lod;
 pub mod msg;
 pub mod pose;
