@@ -4,6 +4,8 @@ pub mod message;
 pub mod slot;
 pub mod train_stream;
 
+/// Focus area of the running training (set live by the embedding page).
+pub use brush_train::roi;
 pub use brush_vfs::DataSource;
 pub type ProcessDevice = burn::tensor::Device;
 

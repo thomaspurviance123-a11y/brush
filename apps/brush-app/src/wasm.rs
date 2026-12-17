@@ -266,6 +266,13 @@ impl EmbeddedApp {
         }
     }
 
+    /// Focus area of the training, live: `[cx, cy, cz, qx, qy, qz, qw, sx, sy, sz]`
+    /// (centre, rotation, full size in scene coordinates); an empty array clears it.
+    #[wasm_bindgen]
+    pub fn set_roi(&self, values: Vec<f32>) {
+        brush_process::roi::set_live(brush_process::roi::RoiBox::from_slice(&values));
+    }
+
     /// Stop the app and free its canvas (the page is closing the view).
     #[wasm_bindgen]
     pub fn destroy(&self) {
@@ -281,6 +288,7 @@ impl EmbeddedApp {
         if let Some(mut app) = self.runner.app_mut::<App>() {
             app.context().reset_session();
             app.embed_status = crate::ui::app::EmbedStatus { state: "idle".into(), ..Default::default() };
+            brush_process::roi::set_live(None);
         }
     }
 

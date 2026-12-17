@@ -1083,6 +1083,7 @@ impl AppPane for ScenePanel {
                 }
             });
 
+            draw_focus_area(ui, rect, &camera);
             self.update_and_draw_reference_pose_bars(ui, rect, &camera, delta_time);
 
             if interactive {
@@ -1147,5 +1148,52 @@ impl AppPane for ScenePanel {
 
     fn inner_margin(&self) -> f32 {
         0.0
+    }
+}
+
+/// The training's focus area as an orange wire box over the splats.
+fn draw_focus_area(ui: &egui::Ui, rect: Rect, camera: &brush_render::camera::Camera) {
+    let Some(roi) = brush_process::roi::live() else {
+        return;
+    };
+    let size = glam::uvec2(rect.width().round() as u32, rect.height().round() as u32);
+    let focal = camera.focal(size);
+    let center = camera.center(size);
+    let to_cam = camera.world_to_local();
+    let corners = roi.corners().map(|p| to_cam.transform_point3(p));
+    let near = 1e-3;
+    let painter = ui.painter_at(rect);
+    let stroke = egui::Stroke::new(1.5, Color32::from_rgb(0xf9, 0x73, 0x16));
+    let screen = |p: Vec3| {
+        egui::pos2(
+            rect.min.x + focal.x * p.x / p.z + center.x,
+            rect.min.y + focal.y * p.y / p.z + center.y,
+        )
+    };
+    for (a, b) in [
+        (0, 1),
+        (2, 3),
+        (4, 5),
+        (6, 7),
+        (0, 2),
+        (1, 3),
+        (4, 6),
+        (5, 7),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ] {
+        let (mut p, mut q) = (corners[a], corners[b]);
+        // Clip the edge at the camera's near plane.
+        if p.z < near && q.z < near {
+            continue;
+        }
+        if p.z < near {
+            p = p.lerp(q, (near - p.z) / (q.z - p.z));
+        } else if q.z < near {
+            q = q.lerp(p, (near - q.z) / (p.z - q.z));
+        }
+        painter.line_segment([screen(p), screen(q)], stroke);
     }
 }

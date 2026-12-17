@@ -55,6 +55,16 @@ pub(crate) async fn train_stream(
     let process_config = &train_stream_config.process_config;
     log::info!("Using seed {}", process_config.seed);
 
+    let roi = brush_train::roi::RoiBox::from_slice(&train_stream_config.train_config.roi);
+    if let Some(roi) = roi {
+        log::info!(
+            "Focus area: centre {:?}, size {:?}",
+            roi.center,
+            roi.half * 2.0
+        );
+    }
+    brush_train::roi::set_live(roi);
+
     device.seed(process_config.seed);
     let mut rng = rand::rngs::StdRng::seed_from_u64(process_config.seed);
 

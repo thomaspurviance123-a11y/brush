@@ -152,6 +152,26 @@ pub struct TrainConfig {
     /// estimated from the camera spacing (with a 1m minimum).
     #[arg(long, help_heading = "Training options")]
     pub random_init_scene_scale: Option<f32>,
+
+    /// Focus area: a box `cx,cy,cz,qx,qy,qz,qw,sx,sy,sz` (centre, rotation, full size) in
+    /// scene coordinates. Training puts its splats and effort there. Empty disables.
+    #[arg(
+        long,
+        help_heading = "Focus area",
+        value_delimiter = ',',
+        num_args = 10,
+        allow_hyphen_values = true
+    )]
+    #[serde(default)]
+    pub roi: Vec<f32>,
+
+    /// Share of new splats placed inside the focus area (0–1); below 0 means auto.
+    #[arg(long, help_heading = "Focus area", default_value = "-1")]
+    pub roi_growth_inside: f32,
+
+    /// Learning-rate factor for splats whose ray from the current camera misses the focus area.
+    #[arg(long, help_heading = "Focus area", default_value = "0.1")]
+    pub roi_outside_lr: f32,
 }
 
 impl Default for TrainConfig {

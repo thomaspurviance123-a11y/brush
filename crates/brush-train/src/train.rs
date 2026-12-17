@@ -58,12 +58,23 @@ fn step_param<const D: usize>(
     param: Param<Tensor<D>>,
     state: &mut AdamState<D>,
     grads: &mut Gradients,
+    weight: Option<&Tensor<1>>,
 ) -> Param<Tensor<D>> {
     param.map(|t| {
         let Some(grad) = t.grad_remove(grads) else {
             return t;
         };
-        let stepped = adam.step(lr, t.inner(), &grad, state);
+        let old = t.inner();
+        let stepped = adam.step(lr, old.clone(), &grad, state);
+        // Per-splat step size (focus area): old + (stepped - old) * weight.
+        let stepped = match weight {
+            Some(w) => {
+                let mut shape = [1; D];
+                shape[0] = w.dims()[0];
+                old.clone() + (stepped - old) * w.clone().reshape(shape)
+            }
+            None => stepped,
+        };
         Tensor::from_inner(stepped).require_grad()
     })
 }
@@ -488,6 +499,17 @@ impl SplatTrainer {
 
         optimizer.transforms.scaling = Some(lr_scaling);
 
+        // Focus area: splats whose ray from this camera misses the box only fill
+        // background pixels; they learn slower.
+        let roi_weight = match crate::roi::live() {
+            Some(roi) if self.config.roi_outside_lr < 1.0 => {
+                let means = splats.transforms.val().inner().slice(s![.., 0..3]);
+                let f = self.config.roi_outside_lr.max(0.0);
+                Some(roi.ray_hits(means, camera.position) * (1.0 - f) + f)
+            }
+            _ => None,
+        };
+
         splats = trace_span!("Optimizer step").in_scope(|| {
             splats.transforms = trace_span!("Transforms step").in_scope(|| {
                 step_param(
@@ -496,6 +518,7 @@ impl SplatTrainer {
                     splats.transforms,
                     &mut optimizer.transforms,
                     &mut grads,
+                    roi_weight.as_ref(),
                 )
             });
             trace_span!("SH Coeffs step").in_scope(|| {
@@ -519,6 +542,7 @@ impl SplatTrainer {
                     splats.raw_opacities,
                     &mut optimizer.opacities,
                     &mut grads,
+                    roi_weight.as_ref(),
                 )
             });
             splats
@@ -647,6 +671,19 @@ impl SplatTrainer {
 
         let mut split_inds = HashSet::new();
 
+        // Focus area: which splats sit inside the box (new splats go mostly there).
+        let roi_inside = match crate::roi::live() {
+            Some(roi) => Some(
+                roi.inside(splats.means())
+                    .into_data_async()
+                    .await
+                    .expect("Failed to read focus area")
+                    .try_into_vec::<f32>()
+                    .expect("Failed to read focus area"),
+            ),
+            None => None,
+        };
+
         // Force-split splats that are too big on screen (every refine). Rather
         // than killing them (the old `kill_at_screen_size`), we split them and
         // shrink the children down to `split_at_screen_size` on screen — see
@@ -710,7 +747,7 @@ impl SplatTrainer {
                     .expect("Failed to get weights")
                     .try_into_vec::<f32>()
                     .expect("Failed to read weights");
-                let growth_inds = multinomial_sample(&mut self.rng, &weights, grow_count);
+                let growth_inds = self.sample_focused(&weights, grow_count, &roi_inside);
                 split_inds.extend(growth_inds);
             }
         }
@@ -734,7 +771,7 @@ impl SplatTrainer {
                 resampled_weights[*ind as usize] = 0.0;
             }
             let resampled_inds =
-                multinomial_sample(&mut self.rng, &resampled_weights, replace_count);
+                self.sample_focused(&resampled_weights, replace_count, &roi_inside);
             split_inds.extend(resampled_inds);
         }
         let refine_count = split_inds.len();
@@ -775,6 +812,47 @@ impl SplatTrainer {
                 total_splats: splat_count,
             },
         )
+    }
+
+    /// Sample `n` splats by `weights`; with a focus area, a fixed share of them
+    /// from inside the box (the rest from outside), as far as there are candidates.
+    fn sample_focused(&mut self, weights: &[f32], n: u32, inside: &Option<Vec<f32>>) -> Vec<i32> {
+        let Some(inside) = inside else {
+            return multinomial_sample(&mut self.rng, weights, n);
+        };
+        let share = if self.config.roi_growth_inside < 0.0 {
+            crate::roi::AUTO_GROWTH_INSIDE
+        } else {
+            self.config.roi_growth_inside.min(1.0)
+        };
+        let part = |want_inside: bool| -> Vec<f32> {
+            weights
+                .iter()
+                .zip(inside)
+                .map(|(&w, &i)| {
+                    if (i > 0.5) == want_inside && w.is_finite() {
+                        w.max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect()
+        };
+        let (w_in, w_out) = (part(true), part(false));
+        let count = |w: &[f32]| w.iter().filter(|&&x| x > 0.0).count() as u32;
+        let (c_in, c_out) = (count(&w_in), count(&w_out));
+        let mut n_in = ((n as f32 * share).round() as u32).min(c_in);
+        let n_out = (n - n_in).min(c_out);
+        // Fill up from inside when outside has too few candidates.
+        n_in = (n - n_out).min(c_in);
+        let mut out = Vec::with_capacity((n_in + n_out) as usize);
+        if n_in > 0 {
+            out.extend(multinomial_sample(&mut self.rng, &w_in, n_in));
+        }
+        if n_out > 0 {
+            out.extend(multinomial_sample(&mut self.rng, &w_out, n_out));
+        }
+        out
     }
 
     fn refine_splats(
