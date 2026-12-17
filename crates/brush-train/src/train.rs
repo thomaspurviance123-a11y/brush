@@ -814,8 +814,8 @@ impl SplatTrainer {
         )
     }
 
-    /// Sample `n` splats by `weights`; with a focus area, a fixed share of them
-    /// from inside the box (the rest from outside), as far as there are candidates.
+    /// Sample up to `n` splats by `weights`. With a focus area, candidates inside
+    /// the box keep their part of `n`; those outside get at most `1 - share` of the total.
     fn sample_focused(&mut self, weights: &[f32], n: u32, inside: &Option<Vec<f32>>) -> Vec<i32> {
         let Some(inside) = inside else {
             return multinomial_sample(&mut self.rng, weights, n);
@@ -841,10 +841,12 @@ impl SplatTrainer {
         let (w_in, w_out) = (part(true), part(false));
         let count = |w: &[f32]| w.iter().filter(|&&x| x > 0.0).count() as u32;
         let (c_in, c_out) = (count(&w_in), count(&w_out));
-        let mut n_in = ((n as f32 * share).round() as u32).min(c_in);
-        let n_out = (n - n_in).min(c_out);
-        // Fill up from inside when outside has too few candidates.
-        n_in = (n - n_out).min(c_in);
+        // Inside keeps what it would get anyway (never more: the box would fill up
+        // with splats the background asked for); outside gets at most its share.
+        let total = (c_in + c_out).max(1) as u64;
+        let n_in = ((n as u64 * c_in as u64 / total) as u32).min(c_in);
+        let n_out_cap = (n_in as f32 * (1.0 - share) / share.max(0.01)).ceil() as u32;
+        let n_out = (n - n_in).min(n_out_cap).min(c_out);
         let mut out = Vec::with_capacity((n_in + n_out) as usize);
         if n_in > 0 {
             out.extend(multinomial_sample(&mut self.rng, &w_in, n_in));
