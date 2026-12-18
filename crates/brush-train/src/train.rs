@@ -418,7 +418,6 @@ impl SplatTrainer {
             if let Some((_, grid)) = &grid_params {
                 loss = loss + BilateralGrids::total_variation(grid.clone()) * TV_WEIGHT;
             }
-
             // LPIPS still needs an f32 RGB tensor for VGG. Materialising it
             // here costs ~99 MB at 4K, only when LPIPS is enabled.
             #[cfg(not(target_family = "wasm"))]
@@ -672,9 +671,10 @@ impl SplatTrainer {
         let mut split_inds = HashSet::new();
 
         // Focus area: which splats sit inside the box (new splats go mostly there).
-        let roi_inside = match crate::roi::live() {
-            Some(roi) => Some(
-                roi.inside(splats.means())
+        let roi_inside_t = crate::roi::live().map(|roi| roi.inside(splats.means()));
+        let roi_inside = match &roi_inside_t {
+            Some(t) => Some(
+                t.clone()
                     .into_data_async()
                     .await
                     .expect("Failed to read focus area")
@@ -718,7 +718,15 @@ impl SplatTrainer {
 
         let pre_high_grad = split_inds.len();
         if iter >= self.config.growth_start_iter && iter < self.config.growth_stop_iter {
-            let above_threshold = refiner.above_threshold(self.config.growth_grad_threshold);
+            let mut above_threshold = refiner.above_threshold(self.config.growth_grad_threshold);
+            // Focus area: inside the box, smaller errors already grow new splats.
+            if let Some(inside) = &roi_inside_t {
+                let low = refiner.above_threshold(
+                    self.config.growth_grad_threshold * self.config.roi_inside_threshold,
+                );
+                above_threshold =
+                    above_threshold.bool_or(low.bool_and(inside.clone().greater_elem(0.5)));
+            }
 
             let threshold_count = above_threshold
                 .clone()

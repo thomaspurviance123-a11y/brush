@@ -169,9 +169,14 @@ pub struct TrainConfig {
     #[arg(long, help_heading = "Focus area", default_value = "-1")]
     pub roi_growth_inside: f32,
 
-    /// Learning-rate factor for splats whose ray from the current camera misses the focus area.
-    #[arg(long, help_heading = "Focus area", default_value = "0.1")]
+    /// Learning-rate factor for splats whose ray from the current camera misses the focus area
+    /// (1 = no change; lower made the background hazy and the object worse in tests).
+    #[arg(long, help_heading = "Focus area", default_value = "1.0")]
     pub roi_outside_lr: f32,
+
+    /// Growth threshold inside the focus area, as a factor of `growth_grad_threshold`.
+    #[arg(long, help_heading = "Focus area", default_value = "0.5")]
+    pub roi_inside_threshold: f32,
 }
 
 impl Default for TrainConfig {
