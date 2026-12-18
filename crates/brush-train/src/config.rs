@@ -100,6 +100,15 @@ pub struct TrainConfig {
     #[arg(long, help_heading = "Training options", default_value = "0.004")]
     pub opac_decay: f32,
 
+    /// Opacity decay after growth stops, as a factor of `opac_decay` (1 = unchanged, 0 = none).
+    #[arg(long, help_heading = "Training options", default_value = "1.0")]
+    pub opac_decay_after_growth: f32,
+
+    /// After growth stops, push each splat's opacity towards 0 or 1 (solid surfaces).
+    /// Loss `weight · Σ o(1-o) / pixels`. 0 disables.
+    #[arg(long, help_heading = "Training options", default_value = "0.0")]
+    pub opacity_binarize_weight: f32,
+
     /// Mip-Splatting 3D-filter strength (the paper's `s`): each splat gets a
     /// per-splat world-space scale floor `sqrt(min_scale_factor) · pixel size
     /// at the nearest observing camera`, i.e. a ~0.32px std-dev floor at the

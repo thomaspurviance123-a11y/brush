@@ -418,6 +418,18 @@ impl SplatTrainer {
             if let Some((_, grid)) = &grid_params {
                 loss = loss + BilateralGrids::total_variation(grid.clone()) * TV_WEIGHT;
             }
+            // Solid surfaces: once splats stop growing, half-transparent ones are
+            // pushed to become opaque or vanish (per pixel, like the image loss).
+            if self.config.opacity_binarize_weight > 0.0
+                && self.step_count >= self.config.growth_stop_iter
+            {
+                let o = sigmoid(splats.raw_opacities.val());
+                let pixels = (img_h * img_w) as f32;
+                loss = loss
+                    + (o.clone() * (o.neg() + 1.0)).sum()
+                        * (self.config.opacity_binarize_weight / pixels);
+            }
+
             // LPIPS still needs an f32 RGB tensor for VGG. Materialising it
             // here costs ~99 MB at 4K, only when LPIPS is enabled.
             #[cfg(not(target_family = "wasm"))]
@@ -989,7 +1001,12 @@ impl SplatTrainer {
 
         let train_t = (iter as f32 / self.config.total_train_iters.max(1) as f32).clamp(0.0, 1.0);
         let t_shrink_strength = 1.0 - train_t;
-        let minus_opac = self.config.opac_decay * t_shrink_strength;
+        let after_growth = if iter >= self.config.growth_stop_iter {
+            self.config.opac_decay_after_growth
+        } else {
+            1.0
+        };
+        let minus_opac = self.config.opac_decay * t_shrink_strength * after_growth;
 
         // Lower opacity slowly over time.
         splats.raw_opacities = splats.raw_opacities.map(|f| {
